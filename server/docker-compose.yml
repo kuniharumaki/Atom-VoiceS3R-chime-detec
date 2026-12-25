@@ -1,0 +1,12 @@
+services:
+  chime-ml-studio:
+    build: .
+    container_name: chime-ml-studio
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8085}:8085"
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+      - ./seed_samples:/app/seed_samples:ro

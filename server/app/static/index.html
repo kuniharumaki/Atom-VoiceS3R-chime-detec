@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Chime ML Studio — Atom VoiceS3R</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="container">
+    <header class="topbar">
+      <div>
+        <h1>🔔 Chime &amp; Sound ML Studio</h1>
+        <p class="subtitle">マイコン単体 Edge-ML 推論 ＋ ブラウザ振り分け・追加学習プラットフォーム</p>
+      </div>
+      <div class="topbar-actions">
+        <button id="btn-discovery" class="btn btn-discovery" onclick="toggleDiscoveryMode()">
+          🎙️ 新種音キャプチャモード (5分間)
+        </button>
+        <button class="btn btn-sec" onclick="syncDeviceNow()">🔄 今すぐ同期</button>
+      </div>
+    </header>
+
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- Status Cards -->
+    <section class="status-grid">
+      <div class="card">
+        <div class="card-label">Atom VoiceS3R</div>
+        <div id="stat-device" class="card-val">未接続</div>
+        <div id="stat-device-sub" class="card-sub">IP未設定 / MQTT待機中</div>
+      </div>
+      <div class="card">
+        <div class="card-label">マイコン推論モデル</div>
+        <div id="stat-model" class="card-val">未学習 (ベースライン)</div>
+        <div id="stat-model-sub" class="card-sub">-</div>
+      </div>
+      <div class="card">
+        <div class="card-label">保存済みイベント</div>
+        <div id="stat-events" class="card-val">0 件</div>
+        <div id="stat-events-sub" class="card-sub">未振り分け: 0 / ブロック: 0</div>
+      </div>
+      <div class="card">
+        <div class="card-label">MQTT / Collector</div>
+        <div id="stat-mqtt" class="card-val">未接続</div>
+        <div id="stat-mqtt-sub" class="card-sub">15秒ごとにHTTP同期</div>
+      </div>
+    </section>
+
+    <!-- Navigation Tabs -->
+    <nav class="tabs">
+      <button class="tab active" data-tab="events" onclick="switchTab('events')">🎧 検知履歴・振り分け</button>
+      <button class="tab" data-tab="train" onclick="switchTab('train')">🧠 機械学習・モデル反映</button>
+      <button class="tab" data-tab="classes" onclick="switchTab('classes')">🏷️ 音クラス・WAV登録</button>
+      <button class="tab" data-tab="settings" onclick="switchTab('settings')">⚙️ デバイス設定・OTA</button>
+    </nav>
+
+    <!-- Tab 1: Events & Labeling -->
+    <section id="tab-events" class="tab-panel active">
+      <div class="toolbar">
+        <div id="filter-pills" class="filter-pills"></div>
+        <div class="toolbar-right">
+          <button id="btn-import-seeds" class="btn btn-sec hidden" onclick="importSeeds()">
+            📥 初期サンプルWAV取り込み
+          </button>
+          <button class="btn btn-pri" onclick="switchTab('classes')">＋ WAV手動アップロード</button>
+        </div>
+      </div>
+      <div id="events-list" class="events-list"></div>
+    </section>
+
+    <!-- Tab 2: ML Training & Deployment -->
+    <section id="tab-train" class="tab-panel">
+      <div class="panel-grid">
+        <div class="card">
+          <h2>モデル再学習 &amp; マイコン反映</h2>
+          <p class="muted">
+            振り分け済みの正解データ（玄関・エントランス・電話など）と誤検知（Noise）データから
+            決定木アンサンブル＋スペクトル類似度モデルを学習し、Atom VoiceS3R のフラッシュメモリへ直接書き込みます。
+          </p>
+          <div id="class-summary-bars" class="summary-bars"></div>
+          <div class="btn-row" style="margin-top: 16px;">
+            <button class="btn btn-sec" onclick="runTraining(false)">🧪 学習して精度プレビュー</button>
+            <button class="btn btn-pri" onclick="runTraining(true)">🚀 再学習してマイコンに反映</button>
+          </div>
+          <div id="train-result" class="train-result hidden"></div>
+        </div>
+
+        <div class="card">
+          <h2>モデル履歴・ロールバック</h2>
+          <div id="models-list" class="models-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 3: Sound Classes & WAV Upload -->
+    <section id="tab-classes" class="tab-panel">
+      <div class="panel-grid">
+        <div class="card">
+          <h2>新しい音クラスを追加（例: 電話・洗濯機）</h2>
+          <p class="muted">
+            チャイム以外の電子音を追加したい場合、ここでクラスを作成してから「🎙️ 新種音キャプチャモード」をONにして対象の音を鳴らしてください。
+          </p>
+          <form onsubmit="createSoundClass(event)" class="form-stack">
+            <label>クラスID（半角英数・MQTTのtypeになります）
+              <input id="new-cls-name" type="text" placeholder="例: Phone" pattern="[A-Za-z0-9_-]+" maxlength="23" required>
+            </label>
+            <label>表示名（日本語OK）
+              <input id="new-cls-display" type="text" placeholder="例: 電話着信音" required>
+            </label>
+            <label>バッジ色
+              <input id="new-cls-color" type="color" value="#38bdf8">
+            </label>
+            <button type="submit" class="btn btn-pri">クラスを追加</button>
+          </form>
+          <h3 style="margin-top:20px;">登録済みクラス</h3>
+          <div id="classes-list" class="classes-list"></div>
+        </div>
+
+        <div class="card">
+          <h2>WAVファイルから学習データを登録</h2>
+          <p class="muted">手元にある録音WAVファイル（玄関・エントランス・電話・ノイズ等）をアップロードして学習セットに追加できます。</p>
+          <form onsubmit="uploadWavSample(event)" class="form-stack">
+            <label>WAVファイル（16bit PCM）
+              <input id="upload-wav-file" type="file" accept=".wav,audio/wav" required>
+            </label>
+            <label>初期ラベル
+              <select id="upload-wav-label"></select>
+            </label>
+            <label>メモ
+              <input id="upload-wav-notes" type="text" placeholder="例: スマホ録音から変換">
+            </label>
+            <button type="submit" class="btn btn-pri">アップロードして特徴抽出</button>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 4: Settings & OTA -->
+    <section id="tab-settings" class="tab-panel">
+      <div class="panel-grid">
+        <div class="card">
+          <h2>接続・MQTT設定</h2>
+          <form onsubmit="saveSettings(event)" class="form-stack">
+            <label>Atom VoiceS3R IPアドレス（MQTT接続時は自動検出）
+              <input id="set-device-ip" type="text" placeholder="例: 192.168.1.50">
+            </label>
+            <label>MQTT ブローカーホスト
+              <input id="set-mqtt-host" type="text" placeholder="例: 192.168.1.100">
+            </label>
+            <label>MQTT ポート
+              <input id="set-mqtt-port" type="number" value="1883">
+            </label>
+            <label>MQTT トピック
+              <input id="set-mqtt-topic" type="text" placeholder="home/sensors/intercom/state">
+            </label>
+            <button type="submit" class="btn btn-pri">設定を保存して再接続</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <h2>マイコン動作設定 &amp; 無線OTA更新</h2>
+          <div class="form-stack">
+            <label class="checkbox-row">
+              <input id="cfg-ml-enabled" type="checkbox" checked>
+              <span>Edge-ML モデルによる推論を有効にする（OFFで従来のルールベース）</span>
+            </label>
+            <label>開始音量閾値 (amp_threshold_start)
+              <input id="cfg-amp-start" type="number" value="15000" step="500">
+            </label>
+            <label>新種音キャプチャ閾値 (discovery_amp_threshold)
+              <input id="cfg-amp-disc" type="number" value="8000" step="500">
+            </label>
+            <button type="button" class="btn btn-sec" onclick="saveDeviceRuntimeConfig()">マイコン設定に反映</button>
+          </div>
+
+          <hr style="border-color: var(--border); margin: 20px 0;">
+          <h3>Web OTA ファームウェア更新</h3>
+          <p class="muted"><code>.pio/build/atoms3r/firmware.bin</code> をWi-Fi経由でマイコンへ書き込みます。</p>
+          <form onsubmit="uploadOtaFirmware(event)" class="form-stack">
+            <input id="ota-file" type="file" accept=".bin" required>
+            <button type="submit" class="btn btn-dan">OTAアップロード＆再起動</button>
+          </form>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

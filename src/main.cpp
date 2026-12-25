@@ -1,13 +1,23 @@
 #include <Arduino.h>
-#include <WiFi.h>
-#include <WebServer.h>
-#include <time.h>
+#include <ArduinoJson.h>
+#include <ESPmDNS.h>
+#include <LittleFS.h>
 #include <M5EchoBase.h>
 #include <M5UnitOLED.h>
-#include <arduinoFFT.h>
 #include <PubSubClient.h>
-#include "wifi_config.h" // WIFI_SSID, WIFI_PASS, MQTT_SERVER, MQTT_PORT, MQTT_TOPIC, DEVICE_ID, NTP_SERVER_PRIMARY, NTP_SERVER_SECONDARY
+#include <Update.h>
+#include <WebServer.h>
+#include <WiFi.h>
+#include <arduinoFFT.h>
+#include <esp_heap_caps.h>
+#include <esp_system.h>
 #include <esp_task_wdt.h>
+#include <math.h>
+#include <time.h>
+
+#include "audio_features.h"
+#include "ml_classifier.h"
+#include "wifi_config.h" // WIFI_SSID, WIFI_PASS, MQTT_SERVER, MQTT_PORT, MQTT_TOPIC, DEVICE_ID, NTP_SERVER_PRIMARY, NTP_SERVER_SECONDARY
 
 // ============================================================
 // NTP & 時刻同期設定
@@ -15,7 +25,6 @@
 static const long GMT_OFFSET_SEC = 9 * 3600; // JST (UTC+9)
 static const int DAYLIGHT_OFFSET_SEC = 0;
 
-// 現在日時フォーマット取得ヘルパー (YYYY-MM-DD HH:MM:SS)
 String getFormattedDateTime() {
     struct tm timeinfo;
     if (getLocalTime(&timeinfo, 100)) {
@@ -23,7 +32,6 @@ String getFormattedDateTime() {
         strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &timeinfo);
         return String(buf);
     }
-    // NTP同期前の場合、Uptimeで代替
     unsigned long s = millis() / 1000;
     char buf[32];
     snprintf(buf, sizeof(buf), "Uptime %02lu:%02lu:%02lu", (s / 3600), (s % 3600) / 60, s % 60);
@@ -31,7 +39,7 @@ String getFormattedDateTime() {
 }
 
 // ============================================================
-// ハードウェアピン定義
+// ハードウェアピン定義 (AGENTS.md 準拠)
 // ============================================================
 static constexpr uint8_t PIN_CODEC_SDA = 45;
 static constexpr uint8_t PIN_CODEC_SCL = 0;
@@ -41,7 +49,7 @@ static constexpr uint8_t PIN_I2S_DIN = 4;
 static constexpr uint8_t PIN_I2S_DOUT = 48;
 static constexpr uint8_t PIN_AMP_EN = 18;
 
-// Grove (OLED用) I2C
+// Grove (OLED用) I2C (Wire1)
 static constexpr uint8_t PIN_GROVE_SDA = 2;
 static constexpr uint8_t PIN_GROVE_SCL = 1;
 
@@ -49,136 +57,553 @@ static constexpr uint8_t PIN_GROVE_SCL = 1;
 static constexpr uint8_t PIN_BTN = 41;
 
 // ============================================================
-// パラメータ
+// オーディオリングバッファ & イベントスロット定義 (PSRAM)
 // ============================================================
-static constexpr uint32_t SAMPLE_RATE = 16000;
-static constexpr size_t FFT_SAMPLES = 1024;
-static constexpr size_t I2S_READ_CHUNK = 512;
-static constexpr size_t RING_BUFFER_SAMPLES = 8192; // 解析用の一時バッファ(小さめでOK)
+static constexpr size_t AUDIO_RING_SAMPLES = 65536; // 4.096秒 @ 16kHz
+static constexpr size_t MAX_EVENT_SLOTS = 12;
 
-// ============================================================
-// チューニング用検知ログ構造体 (RAM上リングバッファ)
-// ============================================================
-struct ChimeLogEntry {
+struct EventSlot {
     uint32_t id;
     uint32_t uptimeSec;
-    char datetimeStr[32];       // "YYYY-MM-DD HH:MM:SS" (NTP未同期時は "Uptime HH:MM:SS")
-    char timeStr[16];           // "HH:MM:SS" (Uptime)
-    char result[12];            // "Entrance" または "Genkan"
-    char reason[64];            // 判定理由詳細
-    uint32_t totalDurationMs;   // 1打目Ding開始から判定確定までの時間
-    uint16_t ding1Chunks;       // 1打目Dingの継続チャンク数 (1チャンク=64ms)
-    uint16_t dong1Chunks;       // 1打目Dongの継続チャンク数
-    float ding1MaxAmp;          // 1打目Ding最大振幅
-    uint32_t ding2IntervalMs;   // 1打目Dingから2打目Ding開始までの間隔 (ms, 0=未検知)
-    uint16_t ding2Chunks;       // 2打目Ding継続チャンク数
-    float ding2MaxAmp;          // 2打目Ding最大振幅
-    bool dong2Detected;         // 2打目Dongが確認されたか
-    float maxAmpOverall;        // シーケンス全体の最大振幅
-    char timeline[160];         // イベントタイムライン文字列
+    char datetimeStr[32];
+    char timeStr[16];
+    char predictedClass[CLASS_NAME_LEN];
+    char baselineResult[16];
+    char reason[64];
+    float confidence;
+    float prototypeSim;
+    bool publishedMqtt;
+    uint32_t totalDurationMs;
+    uint16_t ding1Chunks;
+    uint16_t dong1Chunks;
+    float ding1MaxAmp;
+    uint32_t ding2IntervalMs;
+    uint16_t ding2Chunks;
+    float ding2MaxAmp;
+    bool dong2Detected;
+    float maxAmpOverall;
+    char timeline[160];
+    float features[FEATURE_DIM];
+    bool hasWav;
+    int16_t pcm[EVENT_WAV_SAMPLES];
 };
 
-static constexpr size_t MAX_LOG_ENTRIES = 20;
-static ChimeLogEntry g_logEntries[MAX_LOG_ENTRIES];
-static size_t g_logCount = 0;       // 合計記録数 (リングバッファ用)
-static uint32_t g_logNextId = 1;    // 連番ID
-static SemaphoreHandle_t g_logMutex = nullptr;
-
-// Webサーバー
-static WebServer webServer(80);
-
-// ============================================================
-// グローバル変数
-// ============================================================
-static int16_t g_ringBuffer[RING_BUFFER_SAMPLES];
-static volatile size_t g_writePos = 0;
-static volatile size_t g_samplesAvailable = 0;
+static int16_t *g_audioRing = nullptr;
+static volatile uint64_t g_totalSamplesWritten = 0;
 static SemaphoreHandle_t g_bufferMutex = nullptr;
 
+static EventSlot *g_eventSlots = nullptr;
+static int16_t *g_httpWavScratch = nullptr;
+static size_t g_eventCount = 0;
+static uint32_t g_eventNextId = 1;
+static SemaphoreHandle_t g_logMutex = nullptr;
+
+static MlModel *g_mlModel = nullptr;
+static SemaphoreHandle_t g_modelMutex = nullptr;
+static bool g_littleFsReady = false;
+
+// ============================================================
+// ランタイム設定 (NVS/LittleFS /config.json)
+// ============================================================
+struct RuntimeConfig {
+    bool mlEnabled;
+    float ampThresholdStart;
+    float ampThresholdContinue;
+    float ampThresholdDing2;
+    float discoveryAmpThreshold;
+    uint32_t cooldownMs;
+    bool discoveryMode;
+    unsigned long discoveryStartedMs;
+    uint32_t discoveryTimeoutSec;
+};
+
+static RuntimeConfig g_runtimeConfig = {
+    true,     // mlEnabled
+    15000.0f, // ampThresholdStart
+    8000.0f,  // ampThresholdContinue
+    12000.0f, // ampThresholdDing2
+    8000.0f,  // discoveryAmpThreshold
+    3000,     // cooldownMs
+    false,    // discoveryMode (RAM only)
+    0,        // discoveryStartedMs
+    300       // discoveryTimeoutSec
+};
+static SemaphoreHandle_t g_configMutex = nullptr;
+
+// ============================================================
+// デバイス・ネットワーク・ステータス変数
+// ============================================================
 static M5EchoBase echobase(I2S_NUM_0);
-// OLEDはI2Cポート1 (Wire1) を使用し衝突を回避
 static M5UnitOLED oled(PIN_GROVE_SDA, PIN_GROVE_SCL, 400000, 1, 0x3C);
 static M5Canvas canvas(&oled);
 static bool g_oledEnabled = false;
 
 WiFiClient espClient;
 PubSubClient mqttClient(espClient);
+static WebServer webServer(80);
 static String g_ipAddress = "Offline";
+static uint32_t g_bootId = 0;
 
-// 検知ステータス用
 static volatile float g_currentFreq = 0.0f;
 static volatile float g_currentAmp = 0.0f;
 static String g_statusText = "IDLE";
 static unsigned long g_lastDetectTime = 0;
+static unsigned long g_lastCandidateTime = 0;
 static int g_chimeCount = 0;
 static String g_lastChime = "None";
 static float g_lastDetectMaxAmp = 0.0f;
-static float g_currentDetectMaxAmp = 0.0f;
 
 // MQTT送信用フラグ
 static volatile bool g_pendingPublish = false;
-static String g_publishType = "";
+static char g_publishType[CLASS_NAME_LEN] = "";
+static float g_publishConfidence = 0.0f;
+static uint32_t g_publishEventId = 0;
+
+static volatile bool g_pendingCandidatePublish = false;
+static char g_candidateType[CLASS_NAME_LEN] = "";
+static float g_candidateConfidence = 0.0f;
+static uint32_t g_candidateEventId = 0;
+
 static unsigned long g_lastStatePublishTime = 0;
-
-// オフライン（ネットワーク切断）タイムアウト用
 static unsigned long g_offlineStartTime = 0;
-static constexpr unsigned long OFFLINE_TIMEOUT = 5 * 60 * 1000; // 5 minutes
-
-// OLED表示スリープ用
+static constexpr unsigned long OFFLINE_TIMEOUT = 5 * 60 * 1000;
 static unsigned long g_lastBtnPressTime = 0;
 
+static bool g_otaUpdateError = false;
+static String g_otaErrorMsg = "";
+
 // ============================================================
-// チャイム検知 ステートマシン定義
+// ベースラインチャイム検知 ステートマシン定義
 // ============================================================
 enum DetectState {
     STATE_IDLE,
-    STATE_DETECTING_DING_1,       // 1打目 Ding 検知中
-    STATE_DETECTING_DONG_1,       // 1打目 Dong 検知中
-    STATE_WAIT_ENTRANCE_DING,     // エントランス 2打目 Ding 待ち (時間窓: 650ms 〜 1350ms)
-    STATE_CONFIRMING_DING_2,      // 2打目 Ding の継続確認 (2チャンク以上)
-    STATE_CONFIRMING_DONG_2       // 2打目 Dong への移行確認 (最大400ms待機)
+    STATE_DETECTING_DING_1,
+    STATE_DETECTING_DONG_1,
+    STATE_WAIT_ENTRANCE_DING,
+    STATE_CONFIRMING_DING_2,
+    STATE_CONFIRMING_DONG_2
 };
 
-static DetectState g_detectState = STATE_IDLE;
-static int g_consecutiveDing = 0;
-static int g_consecutiveDong = 0;
-static int g_consecutiveDing2 = 0;
-static int g_missCount = 0;
-static unsigned long g_firstDingTime = 0;
-static unsigned long g_dong1TransitionMs = 0;
-static unsigned long g_ding2StartTime = 0;
-static unsigned long g_dong2WaitStart = 0;
+static const int MIN_CHUNKS = 3;
+static const int MIN_DONG1_CHUNKS = 2;
+static const int MIN_DING2_CHUNKS = 2;
+static const int MIN_ABORT_LOG_DING_CHUNKS = 2;
+static const int MAX_MISS_TOLERANCE = 4;
+static const int MAX_STATE_CHUNKS = 40;
+static const unsigned long ENTRANCE_WINDOW_START_MS = 650;
+static const unsigned long ENTRANCE_DECISION_LIMIT_MS = 1350;
+static const int ENTRANCE_MAX_DING1_CHUNKS = 6;
+static const unsigned long ENTRANCE_MAX_DONG1_TRANSITION_MS = 600;
 
-static float g_ding1MaxAmp = 0.0f;
-static float g_ding2MaxAmp = 0.0f;
-static String g_currentTimeline = "";
+struct BaselineTracker {
+    DetectState state;
+    bool finished;
+    char result[16];
+    char reason[64];
+    unsigned long firstDingTime;
+    unsigned long dong1TransitionMs;
+    unsigned long ding2StartTime;
+    unsigned long dong2WaitStart;
+    int consecutiveDing;
+    int consecutiveDong;
+    int consecutiveDing2;
+    int missCount;
+    float ding1MaxAmp;
+    float ding2MaxAmp;
+    float maxAmpOverall;
+    bool dong2Detected;
+    uint32_t totalDurationMs;
+    String timeline;
+};
 
-static constexpr float AMP_THRESHOLD = 15000.0f; // ユーザー指定 (5000 -> 15000)
-const float AMP_THRESHOLD_START = 15000.0f;
-const float AMP_THRESHOLD_CONTINUE = 8000.0f;
-const float AMP_THRESHOLD_DING2 = 12000.0f;
+static void resetBaselineTracker(BaselineTracker &bt) {
+    bt.state = STATE_IDLE;
+    bt.finished = false;
+    strcpy(bt.result, "Abort");
+    strcpy(bt.reason, "No chime sequence");
+    bt.firstDingTime = 0;
+    bt.dong1TransitionMs = 0;
+    bt.ding2StartTime = 0;
+    bt.dong2WaitStart = 0;
+    bt.consecutiveDing = 0;
+    bt.consecutiveDong = 0;
+    bt.consecutiveDing2 = 0;
+    bt.missCount = 0;
+    bt.ding1MaxAmp = 0.0f;
+    bt.ding2MaxAmp = 0.0f;
+    bt.maxAmpOverall = 0.0f;
+    bt.dong2Detected = false;
+    bt.totalDurationMs = 0;
+    bt.timeline = "";
+}
 
-// 1打目判定用 (実測ログでは Entrance Ding1=4ch, Dong1=4ch と閾値ちょうどでマージンが無かったため緩和)
-const int MIN_CHUNKS = 3;             // 1打目Ding最小チャンク数 (3チャンク = 約192ms)
-const int MIN_DONG1_CHUNKS = 2;       // 1打目Dong最小チャンク数 (2チャンク = 約128ms)
-const int MIN_DING2_CHUNKS = 2;       // 2打目Ding継続判定用 (2チャンク = 約130ms)
-const int MIN_ABORT_LOG_DING_CHUNKS = 2; // この長さ以上Ding1が続いた後に途中破棄した場合のみ診断ログに記録
-const int MAX_MISS_TOLERANCE = 4;
-const int MAX_STATE_CHUNKS = 40;      // 約2.5秒のタイムアウト
+static void stepBaselineTracker(
+    BaselineTracker &bt,
+    const FrameSpec &spec,
+    unsigned long nowMs,
+    const RuntimeConfig &cfg
+) {
+    if (bt.finished) {
+        return;
+    }
 
-// ハイブリッド判定用 時間・テンポパラメータ (1打目Ding開始からの経過時間ms / チャンク数)
-const unsigned long ENTRANCE_WINDOW_START_MS = 650;          // エントランス第2音の受け付け開始 (1打目Dong余韻スパイク排除)
-const unsigned long ENTRANCE_DECISION_LIMIT_MS = 1350;       // 早期玄関判定リミット (エントランス第2音が来なければ確定)
-const int ENTRANCE_MAX_DING1_CHUNKS = 6;                     // エントランス1打目Dingの最大チャンク数 (実測: エントランス=4ch, 玄関=9ch)
-const unsigned long ENTRANCE_MAX_DONG1_TRANSITION_MS = 600;  // エントランス1打目Dong移行時間の最大値 (実測: エントランス≈375ms, 玄関≈847ms)
+    const bool isInSeq = (bt.state != STATE_IDLE);
+    const bool isWaitingDing2 = (bt.state == STATE_WAIT_ENTRANCE_DING || bt.state == STATE_CONFIRMING_DING_2);
+    const float fftAmpGate = isInSeq ? cfg.ampThresholdContinue : cfg.ampThresholdStart;
+
+    bool isDing = false;
+    bool isDong = false;
+    if (spec.maxAmp >= fftAmpGate) {
+        double magThreshold = isInSeq ? 10000.0 : 15000.0;
+        double dingOverDongRatio = isWaitingDing2 ? 1.2 : 1.5;
+        double dingMax = spec.bandMag[5];
+        double dongMax = spec.bandMag[3];
+
+        if (dingMax > magThreshold && dingMax > spec.dingNoiseAvg * 2.0 && dingMax > dongMax * dingOverDongRatio) {
+            isDing = true;
+        }
+        if (dongMax > magThreshold && dongMax > spec.dongNoiseAvg * 2.0 && dongMax > dingMax * 1.5) {
+            isDong = true;
+        }
+    }
+
+    if (bt.state != STATE_IDLE && spec.maxAmp > bt.maxAmpOverall) {
+        bt.maxAmpOverall = spec.maxAmp;
+    }
+
+    auto finishChime = [&](const char *chimeType, const char *reason, bool dong2Ok) {
+        bt.finished = true;
+        bt.state = STATE_IDLE;
+        bt.dong2Detected = dong2Ok;
+        bt.totalDurationMs = (uint32_t)(nowMs - bt.firstDingTime);
+        strncpy(bt.result, chimeType, sizeof(bt.result) - 1);
+        bt.result[sizeof(bt.result) - 1] = '\0';
+        strncpy(bt.reason, reason, sizeof(bt.reason) - 1);
+        bt.reason[sizeof(bt.reason) - 1] = '\0';
+        bt.timeline += " -> " + String(bt.totalDurationMs) + "ms:" + chimeType;
+    };
+
+    auto abortChime = [&](const char *reason) {
+        bt.finished = true;
+        bt.state = STATE_IDLE;
+        bt.totalDurationMs = (bt.firstDingTime > 0) ? (uint32_t)(nowMs - bt.firstDingTime) : 0;
+        strcpy(bt.result, "Abort");
+        strncpy(bt.reason, reason, sizeof(bt.reason) - 1);
+        bt.reason[sizeof(bt.reason) - 1] = '\0';
+        if (bt.timeline.length() > 0) {
+            bt.timeline += " -> " + String(bt.totalDurationMs) + "ms:Abort(A:" + String((int)spec.maxAmp) + ")";
+        }
+    };
+
+    switch (bt.state) {
+        case STATE_IDLE:
+            if (isDing && spec.maxAmp >= cfg.ampThresholdStart) {
+                bt.state = STATE_DETECTING_DING_1;
+                bt.firstDingTime = nowMs;
+                bt.dong1TransitionMs = 0;
+                bt.ding2StartTime = 0;
+                bt.dong2WaitStart = 0;
+                bt.consecutiveDing = 1;
+                bt.consecutiveDong = 0;
+                bt.consecutiveDing2 = 0;
+                bt.missCount = 0;
+                bt.ding1MaxAmp = spec.maxAmp;
+                bt.ding2MaxAmp = 0.0f;
+                bt.maxAmpOverall = spec.maxAmp;
+                bt.timeline = "0ms:Ding1(A:" + String((int)spec.maxAmp) + ")";
+            }
+            break;
+
+        case STATE_DETECTING_DING_1:
+            if (isDong) {
+                if (bt.consecutiveDing >= MIN_CHUNKS) {
+                    bt.state = STATE_DETECTING_DONG_1;
+                    bt.consecutiveDong = 1;
+                    bt.missCount = 0;
+                    unsigned long d1Time = nowMs - bt.firstDingTime;
+                    bt.dong1TransitionMs = d1Time;
+                    bt.timeline += " -> " + String(d1Time) + "ms:Dong1";
+                } else {
+                    abortChime("Ding1 too short before Dong1");
+                }
+            } else if (isDing) {
+                bt.consecutiveDing++;
+                bt.missCount = 0;
+                if (spec.maxAmp > bt.ding1MaxAmp) bt.ding1MaxAmp = spec.maxAmp;
+                if (bt.consecutiveDing > MAX_STATE_CHUNKS) {
+                    abortChime("Ding1 timeout (too long)");
+                }
+            } else {
+                bt.missCount++;
+                if (bt.missCount > MAX_MISS_TOLERANCE) {
+                    abortChime("Ding1: Dong1 not found (miss)");
+                } else if (spec.maxAmp < cfg.ampThresholdContinue) {
+                    abortChime("Ding1: amp dropped before Dong1");
+                }
+            }
+            break;
+
+        case STATE_DETECTING_DONG_1: {
+            unsigned long elapsed = nowMs - bt.firstDingTime;
+            if (isDong) {
+                bt.consecutiveDong++;
+                bt.missCount = 0;
+                if (bt.consecutiveDong > MAX_STATE_CHUNKS) {
+                    if (elapsed >= ENTRANCE_WINDOW_START_MS && bt.consecutiveDong >= MIN_DONG1_CHUNKS) {
+                        bt.state = STATE_WAIT_ENTRANCE_DING;
+                        bt.missCount = 0;
+                    } else {
+                        abortChime("Dong1 timeout (too long)");
+                    }
+                    break;
+                }
+            } else {
+                bt.missCount++;
+            }
+
+            if (bt.consecutiveDong >= MIN_DONG1_CHUNKS) {
+                if (elapsed >= ENTRANCE_WINDOW_START_MS || bt.missCount > MAX_MISS_TOLERANCE || spec.maxAmp < cfg.ampThresholdContinue) {
+                    bt.state = STATE_WAIT_ENTRANCE_DING;
+                    bt.missCount = 0;
+                }
+            } else {
+                if (bt.missCount > MAX_MISS_TOLERANCE) {
+                    abortChime("Dong1 too short (miss)");
+                } else if (spec.maxAmp < cfg.ampThresholdContinue) {
+                    abortChime("Dong1 too short (amp dropped)");
+                }
+            }
+            break;
+        }
+
+        case STATE_WAIT_ENTRANCE_DING: {
+            unsigned long elapsed = nowMs - bt.firstDingTime;
+            if (elapsed >= ENTRANCE_DECISION_LIMIT_MS) {
+                if (bt.consecutiveDing <= ENTRANCE_MAX_DING1_CHUNKS &&
+                    bt.dong1TransitionMs > 0 &&
+                    bt.dong1TransitionMs < ENTRANCE_MAX_DONG1_TRANSITION_MS) {
+                    finishChime("Entrance", "Fast Ding1 tempo (Ding2 missed)", false);
+                } else {
+                    finishChime("Genkan", "Timeout: No Ding2 within 1350ms", false);
+                }
+                break;
+            }
+
+            if (elapsed >= ENTRANCE_WINDOW_START_MS && isDing && spec.maxAmp >= cfg.ampThresholdDing2) {
+                bt.ding2StartTime = nowMs;
+                bt.consecutiveDing2 = 1;
+                bt.ding2MaxAmp = spec.maxAmp;
+
+                if (bt.consecutiveDing <= ENTRANCE_MAX_DING1_CHUNKS &&
+                    bt.dong1TransitionMs > 0 &&
+                    bt.dong1TransitionMs < ENTRANCE_MAX_DONG1_TRANSITION_MS) {
+                    bt.timeline += " -> " + String(elapsed) + "ms:Ding2(A:" + String((int)spec.maxAmp) + ")";
+                    finishChime("Entrance", "Fast Ding1 + Ding2 onset", false);
+                    break;
+                }
+
+                bt.state = STATE_CONFIRMING_DING_2;
+                bt.timeline += " -> " + String(elapsed) + "ms:Ding2?(A:" + String((int)spec.maxAmp) + ")";
+            }
+            break;
+        }
+
+        case STATE_CONFIRMING_DING_2: {
+            unsigned long elapsed = nowMs - bt.firstDingTime;
+            if (isDing && spec.maxAmp >= cfg.ampThresholdContinue) {
+                bt.consecutiveDing2++;
+                if (spec.maxAmp > bt.ding2MaxAmp) bt.ding2MaxAmp = spec.maxAmp;
+                if (bt.consecutiveDing2 >= MIN_DING2_CHUNKS) {
+                    bt.state = STATE_CONFIRMING_DONG_2;
+                    bt.dong2WaitStart = nowMs;
+                    bt.timeline += " -> Ding2_OK(" + String(bt.consecutiveDing2) + "ch)";
+                }
+            } else {
+                bt.timeline += " -> Ding2_Drop";
+                bt.state = STATE_WAIT_ENTRANCE_DING;
+                if (elapsed >= ENTRANCE_DECISION_LIMIT_MS) {
+                    if (bt.consecutiveDing <= ENTRANCE_MAX_DING1_CHUNKS &&
+                        bt.dong1TransitionMs > 0 &&
+                        bt.dong1TransitionMs < ENTRANCE_MAX_DONG1_TRANSITION_MS) {
+                        finishChime("Entrance", "Fast Ding1 tempo (Ding2 brief)", false);
+                    } else {
+                        finishChime("Genkan", "Timeout: Ding2 was noise spike", false);
+                    }
+                }
+            }
+            break;
+        }
+
+        case STATE_CONFIRMING_DONG_2: {
+            unsigned long waitDongTime = nowMs - bt.dong2WaitStart;
+            if (isDong) {
+                unsigned long d2DongTime = nowMs - bt.firstDingTime;
+                bt.timeline += " -> " + String(d2DongTime) + "ms:Dong2";
+                finishChime("Entrance", "Ding2 confirmed + Dong detected", true);
+                break;
+            }
+            if (isDing) {
+                bt.consecutiveDing2++;
+                if (spec.maxAmp > bt.ding2MaxAmp) bt.ding2MaxAmp = spec.maxAmp;
+                if (bt.consecutiveDing2 >= 6) {
+                    finishChime("Entrance", "Ding2 long duration confirmed", false);
+                    break;
+                }
+            }
+            if (waitDongTime > 400) {
+                finishChime("Entrance", "Ding2 confirmed (Dong weak)", false);
+                break;
+            }
+            break;
+        }
+    }
+}
 
 // ============================================================
-// I2S 録音タスク
+// 永続化ヘルパー (LittleFS /config.json & /model.json)
+// ============================================================
+static void saveRuntimeConfigToFs() {
+    if (!g_littleFsReady) return;
+    RuntimeConfig cfg;
+    if (xSemaphoreTake(g_configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        cfg = g_runtimeConfig;
+        xSemaphoreGive(g_configMutex);
+    } else {
+        return;
+    }
+
+    JsonDocument doc;
+    doc["ml_enabled"] = cfg.mlEnabled;
+    doc["amp_threshold_start"] = cfg.ampThresholdStart;
+    doc["amp_threshold_continue"] = cfg.ampThresholdContinue;
+    doc["amp_threshold_ding2"] = cfg.ampThresholdDing2;
+    doc["discovery_amp_threshold"] = cfg.discoveryAmpThreshold;
+    doc["cooldown_ms"] = cfg.cooldownMs;
+
+    File f = LittleFS.open("/config.json", FILE_WRITE);
+    if (f) {
+        serializeJson(doc, f);
+        f.close();
+    }
+}
+
+static void loadRuntimeConfigFromFs() {
+    if (!g_littleFsReady || !LittleFS.exists("/config.json")) return;
+    File f = LittleFS.open("/config.json", FILE_READ);
+    if (!f) return;
+
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, f);
+    f.close();
+    if (err) return;
+
+    if (xSemaphoreTake(g_configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (doc["ml_enabled"].is<bool>()) g_runtimeConfig.mlEnabled = doc["ml_enabled"].as<bool>();
+        if (doc["amp_threshold_start"].is<float>()) g_runtimeConfig.ampThresholdStart = doc["amp_threshold_start"].as<float>();
+        if (doc["amp_threshold_continue"].is<float>()) g_runtimeConfig.ampThresholdContinue = doc["amp_threshold_continue"].as<float>();
+        if (doc["amp_threshold_ding2"].is<float>()) g_runtimeConfig.ampThresholdDing2 = doc["amp_threshold_ding2"].as<float>();
+        if (doc["discovery_amp_threshold"].is<float>()) g_runtimeConfig.discoveryAmpThreshold = doc["discovery_amp_threshold"].as<float>();
+        if (doc["cooldown_ms"].is<uint32_t>()) g_runtimeConfig.cooldownMs = doc["cooldown_ms"].as<uint32_t>();
+        xSemaphoreGive(g_configMutex);
+    }
+    Serial.println("[Config] Loaded /config.json from LittleFS.");
+}
+
+static void loadModelFromFs() {
+    if (!g_littleFsReady || !g_mlModel || !LittleFS.exists("/model.json")) {
+        Serial.println("[ML] No /model.json on LittleFS (running baseline mode).");
+        return;
+    }
+    File f = LittleFS.open("/model.json", FILE_READ);
+    if (!f) return;
+    size_t sz = f.size();
+    if (sz == 0 || sz > 512 * 1024) {
+        f.close();
+        Serial.println("[ML] /model.json size invalid.");
+        return;
+    }
+
+    char *buf = (char *)(psramFound() ? ps_malloc(sz + 1) : malloc(sz + 1));
+    if (!buf) {
+        f.close();
+        return;
+    }
+    size_t readLen = f.readBytes(buf, sz);
+    f.close();
+    buf[readLen] = '\0';
+
+    char errMsg[96] = {0};
+    MlModel *tmpModel = (MlModel *)(psramFound() ? ps_malloc(sizeof(MlModel)) : malloc(sizeof(MlModel)));
+    if (!tmpModel) {
+        free(buf);
+        return;
+    }
+
+    if (loadMlModelFromJson(buf, readLen, tmpModel, errMsg, sizeof(errMsg))) {
+        if (xSemaphoreTake(g_modelMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+            memcpy(g_mlModel, tmpModel, sizeof(MlModel));
+            xSemaphoreGive(g_modelMutex);
+            Serial.printf("[ML] Loaded model v%lu (%u classes, %u trees, mask=0x%04X)\n",
+                          (unsigned long)tmpModel->version,
+                          (unsigned)tmpModel->numClasses,
+                          (unsigned)tmpModel->numTrees,
+                          (unsigned)tmpModel->triggerBandMask);
+        }
+    } else {
+        Serial.printf("[ML] Failed to load /model.json: %s\n", errMsg);
+    }
+
+    free(tmpModel);
+    free(buf);
+}
+
+// ============================================================
+// リングバッファからPCMコピー & イベント保存
+// ============================================================
+static bool copyPcmWindowFromRing(int64_t onsetSample, int16_t *dstPcm) {
+    if (!g_audioRing || !dstPcm) return false;
+    int64_t startSample = onsetSample - (int64_t)(PRE_TRIGGER_FRAMES * AUDIO_FFT_SAMPLES); // onset - 8192
+
+    if (xSemaphoreTake(g_bufferMutex, pdMS_TO_TICKS(50)) != pdTRUE) {
+        return false;
+    }
+
+    uint64_t totalWritten = g_totalSamplesWritten;
+    int64_t oldestAvailable = (totalWritten > AUDIO_RING_SAMPLES) ? (int64_t)(totalWritten - AUDIO_RING_SAMPLES) : 0;
+
+    for (size_t i = 0; i < EVENT_WAV_SAMPLES; i++) {
+        int64_t target = startSample + (int64_t)i;
+        if (target < oldestAvailable || target >= (int64_t)totalWritten) {
+            dstPcm[i] = 0;
+        } else {
+            dstPcm[i] = g_audioRing[(size_t)((uint64_t)target % AUDIO_RING_SAMPLES)];
+        }
+    }
+
+    xSemaphoreGive(g_bufferMutex);
+    return true;
+}
+
+static uint32_t saveEventSlot(const EventSlot &slot) {
+    uint32_t assignedId = 0;
+    if (g_logMutex && xSemaphoreTake(g_logMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+        size_t idx = g_eventCount % MAX_EVENT_SLOTS;
+        g_eventSlots[idx] = slot;
+        assignedId = g_eventNextId++;
+        g_eventSlots[idx].id = assignedId;
+        g_eventCount++;
+        xSemaphoreGive(g_logMutex);
+    }
+    return assignedId;
+}
+
+// ============================================================
+// I2S 録音タスク (Core 1, Priority 3)
 // ============================================================
 void i2sRecordTask(void *pvParameters) {
     esp_task_wdt_add(NULL);
 
-    const size_t stereoChunkBytes = I2S_READ_CHUNK * 4;
+    const size_t stereoChunkBytes = AUDIO_I2S_READ_CHUNK * 4;
     int16_t *stereoBuffer = (int16_t *)malloc(stereoChunkBytes);
     if (!stereoBuffer) {
         Serial.println("[ERROR] i2sRecordTask malloc failed. Rebooting...");
@@ -189,19 +614,16 @@ void i2sRecordTask(void *pvParameters) {
     while (true) {
         esp_task_wdt_reset();
 
-        bool success = echobase.record((uint8_t*)stereoBuffer, stereoChunkBytes);
+        bool success = echobase.record((uint8_t *)stereoBuffer, stereoChunkBytes);
         if (!success) {
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
 
-        if (xSemaphoreTake(g_bufferMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-            for (size_t i = 0; i < I2S_READ_CHUNK; i++) {
-                g_ringBuffer[g_writePos] = stereoBuffer[i * 2]; // Lch
-                g_writePos = (g_writePos + 1) % RING_BUFFER_SAMPLES;
-                if (g_samplesAvailable < RING_BUFFER_SAMPLES) {
-                    g_samplesAvailable++;
-                }
+        if (xSemaphoreTake(g_bufferMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+            for (size_t i = 0; i < AUDIO_I2S_READ_CHUNK; i++) {
+                g_audioRing[g_totalSamplesWritten % AUDIO_RING_SAMPLES] = stereoBuffer[i * 2]; // Lch
+                g_totalSamplesWritten++;
             }
             xSemaphoreGive(g_bufferMutex);
         }
@@ -209,418 +631,334 @@ void i2sRecordTask(void *pvParameters) {
 }
 
 // ============================================================
-// チューニング用ログ保存ヘルパー
+// 周波数解析・検知タスク (Core 0, Priority 2)
 // ============================================================
-void addChimeLog(const ChimeLogEntry &entry) {
-    if (g_logMutex && xSemaphoreTake(g_logMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        size_t idx = g_logCount % MAX_LOG_ENTRIES;
-        g_logEntries[idx] = entry;
-        g_logCount++;
-        xSemaphoreGive(g_logMutex);
+static bool isFrameTonalQualified(
+    const FrameSpec &spec,
+    uint16_t activeMask,
+    float ampGate,
+    const RuntimeConfig &cfg
+) {
+    if (spec.maxAmp < ampGate) return false;
+
+    // 従来互換の Ding (652Hz) 判定
+    if (spec.maxAmp >= cfg.ampThresholdStart &&
+        spec.bandMag[5] > 15000.0f &&
+        spec.bandMag[5] > spec.dingNoiseAvg * 2.0f &&
+        spec.bandMag[5] > spec.bandMag[3] * 1.5f) {
+        return true;
     }
+
+    float totalSpec = 0.0f;
+    float bestMasked = 0.0f;
+    for (size_t b = 0; b < NUM_SPEC_BANDS; b++) {
+        totalSpec += spec.bandMag[b];
+        if ((activeMask & (1u << b)) && spec.bandMag[b] > bestMasked) {
+            bestMasked = spec.bandMag[b];
+        }
+    }
+
+    if (bestMasked > 15000.0f &&
+        (bestMasked / (totalSpec + 1.0f)) >= 0.16f &&
+        bestMasked > 1.35f * spec.lowMag) {
+        return true;
+    }
+
+    return false;
 }
 
-// ============================================================
-// 周波数解析・検知タスク
-// ============================================================
 void monitorTask(void *pvParameters) {
     esp_task_wdt_add(NULL);
 
-    double *vReal = (double *)malloc(FFT_SAMPLES * sizeof(double));
-    double *vImag = (double *)malloc(FFT_SAMPLES * sizeof(double));
-    if (!vReal || !vImag) {
-        Serial.println("[ERROR] monitorTask malloc failed. Rebooting...");
+    double *vReal = (double *)malloc(AUDIO_FFT_SAMPLES * sizeof(double));
+    double *vImag = (double *)malloc(AUDIO_FFT_SAMPLES * sizeof(double));
+    int16_t *frameSamples = (int16_t *)malloc(AUDIO_FFT_SAMPLES * sizeof(int16_t));
+    FrameSpec *captureFrames = (FrameSpec *)malloc(sizeof(FrameSpec) * POST_TRIGGER_FRAMES);
+    EventSlot *workSlot = (EventSlot *)(psramFound() ? ps_malloc(sizeof(EventSlot)) : malloc(sizeof(EventSlot)));
+
+    if (!vReal || !vImag || !frameSamples || !captureFrames || !workSlot) {
+        Serial.println("[ERROR] monitorTask allocation failed. Rebooting...");
         delay(1000);
         ESP.restart();
     }
 
-    ArduinoFFT<double> fft(vReal, vImag, FFT_SAMPLES, SAMPLE_RATE);
+    ArduinoFFT<double> fft(vReal, vImag, AUDIO_FFT_SAMPLES, AUDIO_SAMPLE_RATE);
+
+    uint64_t nextFrameSample = 0;
+    bool initializedSampleCursor = false;
+
+    bool hasPrevFrame = false;
+    bool prevQualified = false;
+    FrameSpec prevSpec;
+    uint64_t prevSampleStart = 0;
+
+    bool captureActive = false;
+    size_t captureCount = 0;
+    size_t captureActiveTonalFrames = 0;
+    uint64_t captureOnsetSample = 0;
+    unsigned long captureStartMs = 0;
+    float captureMaxAmpOverall = 0.0f;
+
+    BaselineTracker baseline;
+    resetBaselineTracker(baseline);
 
     while (true) {
         esp_task_wdt_reset();
 
-        // 1チャンク(1024サンプル = 約64ms)ごとに解析
-        vTaskDelay(pdMS_TO_TICKS(64));
-
+        uint64_t availableTotal = 0;
         if (xSemaphoreTake(g_bufferMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-            if (g_samplesAvailable < FFT_SAMPLES) {
+            availableTotal = g_totalSamplesWritten;
+            if (!initializedSampleCursor && availableTotal >= AUDIO_FFT_SAMPLES) {
+                nextFrameSample = availableTotal - AUDIO_FFT_SAMPLES;
+                initializedSampleCursor = true;
+            }
+            if (initializedSampleCursor && availableTotal > nextFrameSample + (AUDIO_RING_SAMPLES / 2)) {
+                nextFrameSample = availableTotal - AUDIO_FFT_SAMPLES;
+            }
+            if (initializedSampleCursor && availableTotal >= nextFrameSample + AUDIO_FFT_SAMPLES) {
+                for (size_t i = 0; i < AUDIO_FFT_SAMPLES; i++) {
+                    frameSamples[i] = g_audioRing[(size_t)((nextFrameSample + i) % AUDIO_RING_SAMPLES)];
+                }
                 xSemaphoreGive(g_bufferMutex);
+            } else {
+                xSemaphoreGive(g_bufferMutex);
+                vTaskDelay(pdMS_TO_TICKS(16));
                 continue;
             }
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
 
-            size_t startPos;
-            if (g_writePos >= FFT_SAMPLES) {
-                startPos = g_writePos - FFT_SAMPLES;
-            } else {
-                startPos = RING_BUFFER_SAMPLES - (FFT_SAMPLES - g_writePos);
+        uint64_t currSampleStart = nextFrameSample;
+        nextFrameSample += AUDIO_FFT_SAMPLES;
+
+        // 設定・モデル状態をスナップショット
+        RuntimeConfig cfg;
+        if (xSemaphoreTake(g_configMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+            if (g_runtimeConfig.discoveryMode &&
+                (millis() - g_runtimeConfig.discoveryStartedMs >= (unsigned long)g_runtimeConfig.discoveryTimeoutSec * 1000UL)) {
+                g_runtimeConfig.discoveryMode = false;
+                Serial.println("[Discovery] Timeout expired. Switched back to normal mode.");
             }
+            cfg = g_runtimeConfig;
+            xSemaphoreGive(g_configMutex);
+        } else {
+            cfg = g_runtimeConfig;
+        }
 
-            double sum = 0;
-            for (size_t i = 0; i < FFT_SAMPLES; i++) {
-                int16_t sample = g_ringBuffer[(startPos + i) % RING_BUFFER_SAMPLES];
-                vReal[i] = sample;
-                sum += sample;
+        bool modelLoaded = false;
+        uint16_t modelTriggerMask = (1u << 5);
+        if (xSemaphoreTake(g_modelMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+            modelLoaded = g_mlModel->loaded;
+            if (modelLoaded) {
+                modelTriggerMask = g_mlModel->triggerBandMask;
             }
-            xSemaphoreGive(g_bufferMutex);
+            xSemaphoreGive(g_modelMutex);
+        }
 
-            double mean = sum / FFT_SAMPLES;
-            double maxAmp = 0;
-            for (size_t i = 0; i < FFT_SAMPLES; i++) {
-                vReal[i] -= mean;
-                vImag[i] = 0.0;
-                if (abs(vReal[i]) > maxAmp) {
-                    maxAmp = abs(vReal[i]);
-                }
-            }
+        FrameSpec spec;
+        computeFrameSpec(frameSamples, vReal, vImag, fft, captureActive, spec);
 
-            g_currentAmp = maxAmp;
+        g_currentAmp = spec.maxAmp;
+        g_currentFreq = spec.peakFreq;
 
-            bool isDing = false;
-            bool isDong = false;
+        const uint16_t activeMask = cfg.discoveryMode
+                                        ? 0xFFFFu
+                                        : ((modelLoaded && cfg.mlEnabled) ? modelTriggerMask : (1u << 5));
+        const float triggerAmpGate = cfg.discoveryMode ? cfg.discoveryAmpThreshold : cfg.ampThresholdStart;
+        const bool currQualified = isFrameTonalQualified(spec, activeMask, triggerAmpGate, cfg);
 
-            // シーケンス開始後(IDLE以外)は減衰中の音も拾えるようFFT実行閾値を緩和
-            // (従来は Ding1/Dong1 継続中も 15000 未満でFFTをスキップしており、減衰したDong1を取りこぼして途中破棄されていた)
-            const bool isInSequence = (g_detectState != STATE_IDLE);
-            const bool isWaitingDing2 = (g_detectState == STATE_WAIT_ENTRANCE_DING || g_detectState == STATE_CONFIRMING_DING_2);
-            const float fftAmpGate = isInSequence ? AMP_THRESHOLD_CONTINUE : AMP_THRESHOLD;
+        unsigned long nowMs = millis();
 
-            if (maxAmp >= fftAmpGate) {
-                fft.windowing(FFTWindow::Hamming, FFTDirection::Forward);
-                fft.compute(FFTDirection::Forward);
-                fft.complexToMagnitude();
-                
-                // 画面表示用に一番強い周波数（従来のmajorPeak）を取得
-                double peakFreq = 0, peakMag = 0;
-                fft.majorPeak(&peakFreq, &peakMag);
-                if (isnan(peakFreq) || isinf(peakFreq)) peakFreq = 0;
-                g_currentFreq = (float)peakFreq;
+        if (!captureActive) {
+            bool coolEnough = ((nowMs - g_lastDetectTime) >= cfg.cooldownMs) &&
+                              ((nowMs - g_lastCandidateTime) >= 1000UL);
 
-                // --- 複数音（和音・残響）対応の特定帯域ピーク判定 ---
-                // FFT bin = 16000 / 1024 = 15.625 Hz
-                double dingMax = 0;
-                for (int i = 40; i <= 44; i++) { // 625Hz 〜 687Hz
-                    if (vReal[i] > dingMax) dingMax = vReal[i];
-                }
-                
-                double dongMax = 0;
-                for (int i = 31; i <= 35; i++) { // 484Hz 〜 546Hz
-                    if (vReal[i] > dongMax) dongMax = vReal[i];
-                }
+            if (coolEnough && hasPrevFrame) {
+                bool startByDualFrame = (prevQualified && currQualified);
 
-                // --- 局所的なノイズフロアの算出 ---
-                // Ding周辺: 562〜609Hz(36-39) & 703〜796Hz(45-51)
-                double dingNoiseSum = 0;
-                for (int i = 36; i <= 39; i++) dingNoiseSum += vReal[i];
-                for (int i = 45; i <= 51; i++) dingNoiseSum += vReal[i];
-                double dingNoiseAvg = dingNoiseSum / 11.0;
+                // ベースラインチャイム状態機械で 2 チャンク目に入ったかも確認
+                if (startByDualFrame) {
+                    captureActive = true;
+                    captureCount = 2;
+                    captureActiveTonalFrames = 2;
+                    captureOnsetSample = prevSampleStart;
+                    captureStartMs = (nowMs >= 64) ? (nowMs - 64) : nowMs;
+                    captureMaxAmpOverall = (prevSpec.maxAmp > spec.maxAmp) ? prevSpec.maxAmp : spec.maxAmp;
 
-                // Dong周辺: 406〜453Hz(26-29) & 562〜609Hz(36-39)
-                double dongNoiseSum = 0;
-                for (int i = 26; i <= 29; i++) dongNoiseSum += vReal[i];
-                for (int i = 36; i <= 39; i++) dongNoiseSum += vReal[i];
-                double dongNoiseAvg = dongNoiseSum / 8.0;
+                    captureFrames[0] = prevSpec;
+                    captureFrames[1] = spec;
 
-                // --- 判定条件 ---
-                // 1. 絶対閾値 (シーケンス開始判定: 15000.0, 開始後の継続判定: 10000.0)
-                double magThreshold = isInSequence ? 10000.0 : 15000.0;
-                double dingOverDongRatio = isWaitingDing2 ? 1.2 : 1.5; // 2打目は1打目Dong残響を考慮して比率を少し緩和
-                
-                // 2. 局所S/N比 & 排他性
-                // Ding: 絶対値クリア AND 周辺ノイズの2倍以上 AND Dong帯域よりも一定倍率以上大きい
-                if (dingMax > magThreshold && dingMax > dingNoiseAvg * 2.0 && dingMax > dongMax * dingOverDongRatio) {
-                    isDing = true;
-                }
-                // Dong: 絶対値クリア AND 周辺ノイズの2倍以上 AND Ding帯域よりも1.5倍以上大きい
-                if (dongMax > magThreshold && dongMax > dongNoiseAvg * 2.0 && dongMax > dingMax * 1.5) {
-                    isDong = true;
-                }
-            } else {
-                g_currentFreq = 0.0f;
-            }
-            
-            if (g_detectState != STATE_IDLE && g_currentAmp > g_currentDetectMaxAmp) {
-                g_currentDetectMaxAmp = g_currentAmp;
-            }
-            
-            auto triggerDetection = [&](const char* chimeType, const char* reason, bool dong2Ok = false) {
-                g_chimeCount++;
-                g_lastChime = chimeType;
-                g_lastDetectTime = millis();
-                g_lastBtnPressTime = millis();
-                g_lastDetectMaxAmp = g_currentDetectMaxAmp;
-                g_statusText = "IDLE";
+                    resetBaselineTracker(baseline);
+                    stepBaselineTracker(baseline, prevSpec, captureStartMs, cfg);
+                    stepBaselineTracker(baseline, spec, nowMs, cfg);
 
-                unsigned long totalDuration = millis() - g_firstDingTime;
-                unsigned long intervalDing2 = (g_ding2StartTime > 0) ? (g_ding2StartTime - g_firstDingTime) : 0;
-
-                // チューニング用ログ保存
-                ChimeLogEntry entry;
-                memset(&entry, 0, sizeof(entry));
-                entry.id = g_logNextId++;
-                entry.uptimeSec = millis() / 1000;
-                uint32_t s = entry.uptimeSec;
-                snprintf(entry.timeStr, sizeof(entry.timeStr), "%02lu:%02lu:%02lu", (s / 3600), (s % 3600) / 60, s % 60);
-                String dtStr = getFormattedDateTime();
-                strncpy(entry.datetimeStr, dtStr.c_str(), sizeof(entry.datetimeStr) - 1);
-
-                Serial.printf("=== CHIME DETECTED: %s ===\n", g_lastChime.c_str());
-                Serial.printf("  Time: %s (Uptime: %s)\n", entry.datetimeStr, entry.timeStr);
-                Serial.printf("  Reason: %s\n", reason);
-                Serial.printf("  Duration: %lu ms, Ding2 Interval: %lu ms, MaxAmp: %.0f\n", totalDuration, intervalDing2, g_lastDetectMaxAmp);
-
-                strncpy(entry.result, chimeType, sizeof(entry.result) - 1);
-                strncpy(entry.reason, reason, sizeof(entry.reason) - 1);
-                entry.totalDurationMs = totalDuration;
-                entry.ding1Chunks = g_consecutiveDing;
-                entry.dong1Chunks = g_consecutiveDong;
-                entry.ding1MaxAmp = g_ding1MaxAmp;
-                entry.ding2IntervalMs = intervalDing2;
-                entry.ding2Chunks = g_consecutiveDing2;
-                entry.ding2MaxAmp = g_ding2MaxAmp;
-                entry.dong2Detected = dong2Ok;
-                entry.maxAmpOverall = g_lastDetectMaxAmp;
-
-                g_currentTimeline += " -> " + String(totalDuration) + "ms:" + chimeType;
-                strncpy(entry.timeline, g_currentTimeline.c_str(), sizeof(entry.timeline) - 1);
-                addChimeLog(entry);
-
-                g_publishType = g_lastChime;
-                g_pendingPublish = true;
-                g_detectState = STATE_IDLE;
-            };
-
-            // シーケンス途中破棄 (未検知) 時の診断ログ記録
-            // ある程度Ding1が続いた後に破棄された場合のみ "Abort" として記録 (MQTT通知・クールダウンは行わない)
-            auto abortSequence = [&](const char* reason, const char* statusText = "IDLE") {
-                if (g_consecutiveDing >= MIN_ABORT_LOG_DING_CHUNKS) {
-                    unsigned long totalDuration = millis() - g_firstDingTime;
-
-                    ChimeLogEntry entry;
-                    memset(&entry, 0, sizeof(entry));
-                    entry.id = g_logNextId++;
-                    entry.uptimeSec = millis() / 1000;
-                    uint32_t s = entry.uptimeSec;
-                    snprintf(entry.timeStr, sizeof(entry.timeStr), "%02lu:%02lu:%02lu", (s / 3600), (s % 3600) / 60, s % 60);
-                    String dtStr = getFormattedDateTime();
-                    strncpy(entry.datetimeStr, dtStr.c_str(), sizeof(entry.datetimeStr) - 1);
-
-                    Serial.printf("--- SEQUENCE ABORTED: %s (Ding1:%dch Dong1:%dch Amp:%.0f) ---\n",
-                                  reason, g_consecutiveDing, g_consecutiveDong, g_currentAmp);
-
-                    strncpy(entry.result, "Abort", sizeof(entry.result) - 1);
-                    strncpy(entry.reason, reason, sizeof(entry.reason) - 1);
-                    entry.totalDurationMs = totalDuration;
-                    entry.ding1Chunks = g_consecutiveDing;
-                    entry.dong1Chunks = g_consecutiveDong;
-                    entry.ding1MaxAmp = g_ding1MaxAmp;
-                    entry.maxAmpOverall = g_currentDetectMaxAmp;
-
-                    g_currentTimeline += " -> " + String(totalDuration) + "ms:Abort(A:" + String((int)g_currentAmp) + ")";
-                    strncpy(entry.timeline, g_currentTimeline.c_str(), sizeof(entry.timeline) - 1);
-                    addChimeLog(entry);
-                }
-                g_detectState = STATE_IDLE;
-                g_statusText = statusText;
-            };
-
-            switch (g_detectState) {
-                case STATE_IDLE:
-                    if (millis() - g_lastDetectTime < 3000) {
-                        break; // 3秒間は再検知しない (反響や多重発火防止)
-                    }
-                    if (isDing && g_currentAmp >= AMP_THRESHOLD_START) {
-                        g_detectState = STATE_DETECTING_DING_1;
-                        g_firstDingTime = millis();
-                        g_dong1TransitionMs = 0;
-                        g_ding2StartTime = 0;
-                        g_dong2WaitStart = 0;
-                        g_consecutiveDing = 1;
-                        g_consecutiveDong = 0;
-                        g_consecutiveDing2 = 0;
-                        g_missCount = 0;
-                        g_ding1MaxAmp = g_currentAmp;
-                        g_ding2MaxAmp = 0.0f;
-                        g_currentDetectMaxAmp = g_currentAmp;
+                    if (cfg.discoveryMode) {
+                        g_statusText = "Discovering...";
+                    } else if (baseline.state == STATE_DETECTING_DING_1) {
                         g_statusText = "Ding 1";
-                        g_currentTimeline = "0ms:Ding1(A:" + String((int)g_currentAmp) + ")";
-                    }
-                    break;
-
-                case STATE_DETECTING_DING_1:
-                    if (isDong) {
-                        if (g_consecutiveDing >= MIN_CHUNKS) {
-                            g_detectState = STATE_DETECTING_DONG_1;
-                            g_consecutiveDong = 1;
-                            g_missCount = 0;
-                            g_statusText = "Dong 1";
-                            unsigned long d1Time = millis() - g_firstDingTime;
-                            g_dong1TransitionMs = d1Time;
-                            g_currentTimeline += " -> " + String(d1Time) + "ms:Dong1";
-                        } else {
-                            // Dingが短すぎた（ノイズ）
-                            abortSequence("Ding1 too short before Dong1");
-                        }
-                    } else if (isDing) {
-                        g_consecutiveDing++;
-                        g_missCount = 0;
-                        if (g_currentAmp > g_ding1MaxAmp) g_ding1MaxAmp = g_currentAmp;
-                        if (g_consecutiveDing > MAX_STATE_CHUNKS) { // タイムアウト
-                            abortSequence("Ding1 timeout (too long)", "IDLE (Timeout)");
-                        }
                     } else {
-                        g_missCount++;
-                        if (g_missCount > MAX_MISS_TOLERANCE) {
-                            abortSequence("Ding1: Dong1 not found (miss)");
-                        } else if (g_currentAmp < AMP_THRESHOLD_CONTINUE) {
-                            abortSequence("Ding1: amp dropped before Dong1");
-                        }
+                        g_statusText = "Capturing...";
                     }
-                    break;
-
-                case STATE_DETECTING_DONG_1: {
-                    unsigned long elapsed = millis() - g_firstDingTime;
-                    if (isDong) {
-                        g_consecutiveDong++;
-                        g_missCount = 0;
-                        if (g_consecutiveDong > MAX_STATE_CHUNKS) {
-                            if (elapsed >= ENTRANCE_WINDOW_START_MS && g_consecutiveDong >= MIN_DONG1_CHUNKS) {
-                                g_detectState = STATE_WAIT_ENTRANCE_DING;
-                                g_statusText = "Wait Ding2";
-                            } else {
-                                abortSequence("Dong1 timeout (too long)", "IDLE (Timeout)");
-                            }
-                            break;
-                        }
-                    } else {
-                        g_missCount++;
-                    }
-
-                    if (g_consecutiveDong >= MIN_DONG1_CHUNKS) {
-                        if (elapsed >= ENTRANCE_WINDOW_START_MS) {
-                            g_detectState = STATE_WAIT_ENTRANCE_DING;
-                            g_statusText = "Wait Ding2";
-                            g_missCount = 0;
-                        } else if (g_missCount > MAX_MISS_TOLERANCE || g_currentAmp < AMP_THRESHOLD_CONTINUE) {
-                            g_detectState = STATE_WAIT_ENTRANCE_DING;
-                            g_statusText = "Wait Ding2";
-                            g_missCount = 0;
-                        }
-                    } else {
-                        if (g_missCount > MAX_MISS_TOLERANCE) {
-                            abortSequence("Dong1 too short (miss)");
-                        } else if (g_currentAmp < AMP_THRESHOLD_CONTINUE) {
-                            abortSequence("Dong1 too short (amp dropped)");
-                        }
-                    }
-                    break;
                 }
+            }
 
-                case STATE_WAIT_ENTRANCE_DING: {
-                    unsigned long elapsed = millis() - g_firstDingTime;
+            prevSpec = spec;
+            prevSampleStart = currSampleStart;
+            prevQualified = currQualified;
+            hasPrevFrame = true;
+            continue;
+        }
 
-                    // 【タイムアウト判定】1350ms経過してもエントランス第2音が来なかった場合
-                    if (elapsed >= ENTRANCE_DECISION_LIMIT_MS) {
-                        // 1打目のテンポが明確に高速(Ding1<=6ch かつ Dong1移行<600ms)ならエントランスと救済判定
-                        if (g_consecutiveDing <= ENTRANCE_MAX_DING1_CHUNKS &&
-                            g_dong1TransitionMs > 0 &&
-                            g_dong1TransitionMs < ENTRANCE_MAX_DONG1_TRANSITION_MS) {
-                            triggerDetection("Entrance", "Fast Ding1 tempo (Ding2 missed)");
-                        } else {
-                            triggerDetection("Genkan", "Timeout: No Ding2 within 1350ms");
-                        }
-                        break;
-                    }
+        // キャプチャ中 (frames[2..31])
+        captureFrames[captureCount] = spec;
+        captureCount++;
+        if (currQualified) {
+            captureActiveTonalFrames++;
+        }
+        if (spec.maxAmp > captureMaxAmpOverall) {
+            captureMaxAmpOverall = spec.maxAmp;
+        }
 
-                    // 【エントランス候補】時間窓内(>=650ms)でDing2を検知
-                    if (elapsed >= ENTRANCE_WINDOW_START_MS && isDing && g_currentAmp >= AMP_THRESHOLD_DING2) {
-                        g_ding2StartTime = millis();
-                        g_consecutiveDing2 = 1;
-                        g_ding2MaxAmp = g_currentAmp;
-
-                        // 1打目が高速テンポ(Ding1<=6ch かつ Dong1移行<600ms)ならDing2立ち上がり(1チャンク目)で即確定
-                        if (g_consecutiveDing <= ENTRANCE_MAX_DING1_CHUNKS &&
-                            g_dong1TransitionMs > 0 &&
-                            g_dong1TransitionMs < ENTRANCE_MAX_DONG1_TRANSITION_MS) {
-                            g_currentTimeline += " -> " + String(elapsed) + "ms:Ding2(A:" + String((int)g_currentAmp) + ")";
-                            triggerDetection("Entrance", "Fast Ding1 + Ding2 onset", false);
-                            break;
-                        }
-
-                        g_detectState = STATE_CONFIRMING_DING_2;
-                        g_statusText = "Ding 2 Check";
-                        g_currentTimeline += " -> " + String(elapsed) + "ms:Ding2?(A:" + String((int)g_currentAmp) + ")";
-                    }
-                    break;
-                }
-
-                case STATE_CONFIRMING_DING_2: {
-                    unsigned long elapsed = millis() - g_firstDingTime;
-
-                    if (isDing && g_currentAmp >= AMP_THRESHOLD_CONTINUE) {
-                        g_consecutiveDing2++;
-                        if (g_currentAmp > g_ding2MaxAmp) g_ding2MaxAmp = g_currentAmp;
-
-                        // 2チャンク以上継続で本物のDing2と確認
-                        if (g_consecutiveDing2 >= MIN_DING2_CHUNKS) {
-                            g_detectState = STATE_CONFIRMING_DONG_2;
-                            g_dong2WaitStart = millis();
-                            g_statusText = "Dong 2 Check";
-                            g_currentTimeline += " -> Ding2_OK(" + String(g_consecutiveDing2) + "ch)";
-                        }
-                    } else {
-                        // 単発スパイクノイズだった
-                        g_currentTimeline += " -> Ding2_Drop";
-                        g_detectState = STATE_WAIT_ENTRANCE_DING;
-                        g_statusText = "Wait Ding2";
-
-                        if (elapsed >= ENTRANCE_DECISION_LIMIT_MS) {
-                            if (g_consecutiveDing <= ENTRANCE_MAX_DING1_CHUNKS &&
-                                g_dong1TransitionMs > 0 &&
-                                g_dong1TransitionMs < ENTRANCE_MAX_DONG1_TRANSITION_MS) {
-                                triggerDetection("Entrance", "Fast Ding1 tempo (Ding2 brief)");
-                            } else {
-                                triggerDetection("Genkan", "Timeout: Ding2 was noise spike");
-                            }
-                        }
-                    }
-                    break;
-                }
-
-                case STATE_CONFIRMING_DONG_2: {
-                    unsigned long elapsed = millis() - g_firstDingTime;
-                    unsigned long waitDongTime = millis() - g_dong2WaitStart;
-
-                    if (isDong) {
-                        unsigned long d2DongTime = millis() - g_firstDingTime;
-                        g_currentTimeline += " -> " + String(d2DongTime) + "ms:Dong2";
-                        triggerDetection("Entrance", "Ding2 confirmed + Dong detected", true);
-                        break;
-                    }
-
-                    if (isDing) {
-                        g_consecutiveDing2++;
-                        if (g_currentAmp > g_ding2MaxAmp) g_ding2MaxAmp = g_currentAmp;
-                        if (g_consecutiveDing2 >= 6) { // 約380ms以上Ding継続
-                            triggerDetection("Entrance", "Ding2 long duration confirmed", false);
-                            break;
-                        }
-                    }
-
-                    // Dong待機タイムアウト (約400ms待ってもDongが現れなかった場合)
-                    // エントランス見逃し防止のため、Ding2が確認できていればEntranceとする
-                    if (waitDongTime > 400) {
-                        triggerDetection("Entrance", "Ding2 confirmed (Dong weak)", false);
-                        break;
-                    }
-                    break;
-                }
+        stepBaselineTracker(baseline, spec, nowMs, cfg);
+        if (!cfg.discoveryMode) {
+            switch (baseline.state) {
+                case STATE_DETECTING_DING_1: g_statusText = "Ding 1"; break;
+                case STATE_DETECTING_DONG_1: g_statusText = "Dong 1"; break;
+                case STATE_WAIT_ENTRANCE_DING: g_statusText = "Wait Ding2"; break;
+                case STATE_CONFIRMING_DING_2: g_statusText = "Ding 2 Check"; break;
+                case STATE_CONFIRMING_DONG_2: g_statusText = "Dong 2 Check"; break;
+                default: g_statusText = "Analyzing..."; break;
             }
         }
+
+        if (captureCount < POST_TRIGGER_FRAMES) {
+            continue;
+        }
+
+        // 32フレーム (2.048s) 完了 -> 特徴量抽出・推論・イベント確定
+        captureActive = false;
+        hasPrevFrame = false;
+        prevQualified = false;
+        g_statusText = "IDLE";
+
+        if (!baseline.finished && baseline.state != STATE_IDLE) {
+            // 2.048s 経過時点で未完了なら強制完了扱いにする
+            if (baseline.state == STATE_WAIT_ENTRANCE_DING ||
+                baseline.state == STATE_CONFIRMING_DING_2 ||
+                baseline.state == STATE_CONFIRMING_DONG_2) {
+                strcpy(baseline.result, "Abort");
+                strcpy(baseline.reason, "Baseline incomplete at 2.0s");
+            }
+        }
+
+        bool meaningful = (captureActiveTonalFrames >= 3) ||
+                          (strcmp(baseline.result, "Abort") != 0) ||
+                          (baseline.consecutiveDing >= MIN_ABORT_LOG_DING_CHUNKS);
+
+        if (!meaningful) {
+            resetBaselineTracker(baseline);
+            continue;
+        }
+
+        memset(workSlot, 0, sizeof(EventSlot));
+        workSlot->uptimeSec = nowMs / 1000;
+        uint32_t s = workSlot->uptimeSec;
+        snprintf(workSlot->timeStr, sizeof(workSlot->timeStr), "%02lu:%02lu:%02lu",
+                 (unsigned long)(s / 3600), (unsigned long)((s % 3600) / 60), (unsigned long)(s % 60));
+        String dtStr = getFormattedDateTime();
+        strncpy(workSlot->datetimeStr, dtStr.c_str(), sizeof(workSlot->datetimeStr) - 1);
+
+        extractEventFeatures(captureFrames, workSlot->features);
+        workSlot->hasWav = copyPcmWindowFromRing((int64_t)captureOnsetSample, workSlot->pcm);
+
+        strncpy(workSlot->baselineResult, baseline.result, sizeof(workSlot->baselineResult) - 1);
+        workSlot->totalDurationMs = (baseline.totalDurationMs > 0) ? baseline.totalDurationMs : (uint32_t)(POST_TRIGGER_FRAMES * 64);
+        workSlot->ding1Chunks = (uint16_t)baseline.consecutiveDing;
+        workSlot->dong1Chunks = (uint16_t)baseline.consecutiveDong;
+        workSlot->ding1MaxAmp = baseline.ding1MaxAmp;
+        workSlot->ding2IntervalMs = (baseline.ding2StartTime > 0 && baseline.firstDingTime > 0)
+                                        ? (uint32_t)(baseline.ding2StartTime - baseline.firstDingTime)
+                                        : 0;
+        workSlot->ding2Chunks = (uint16_t)baseline.consecutiveDing2;
+        workSlot->ding2MaxAmp = baseline.ding2MaxAmp;
+        workSlot->dong2Detected = baseline.dong2Detected;
+        workSlot->maxAmpOverall = captureMaxAmpOverall;
+        if (baseline.timeline.length() > 0) {
+            strncpy(workSlot->timeline, baseline.timeline.c_str(), sizeof(workSlot->timeline) - 1);
+        } else {
+            snprintf(workSlot->timeline, sizeof(workSlot->timeline),
+                     "0ms:TonalOnset(%u/%u frames, MaxAmp:%d)",
+                     (unsigned)captureActiveTonalFrames, (unsigned)POST_TRIGGER_FRAMES, (int)captureMaxAmpOverall);
+        }
+
+        // 推論またはベースライン判定
+        bool acceptedDetection = false;
+        if (cfg.mlEnabled && modelLoaded && xSemaphoreTake(g_modelMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+            MlInferenceResult mlRes = evaluateMlModel(g_mlModel, workSlot->features);
+            xSemaphoreGive(g_modelMutex);
+
+            strncpy(workSlot->predictedClass, mlRes.predictedClass, sizeof(workSlot->predictedClass) - 1);
+            workSlot->confidence = mlRes.confidence;
+            workSlot->prototypeSim = mlRes.prototypeSim;
+            strncpy(workSlot->reason, mlRes.reason, sizeof(workSlot->reason) - 1);
+            acceptedDetection = mlRes.accepted;
+        } else {
+            if (strcmp(baseline.result, "Genkan") == 0 || strcmp(baseline.result, "Entrance") == 0) {
+                acceptedDetection = true;
+                strncpy(workSlot->predictedClass, baseline.result, sizeof(workSlot->predictedClass) - 1);
+                workSlot->confidence = 1.0f;
+                workSlot->prototypeSim = 0.0f;
+                strncpy(workSlot->reason, baseline.reason, sizeof(workSlot->reason) - 1);
+            } else {
+                acceptedDetection = false;
+                strcpy(workSlot->predictedClass, "Noise");
+                workSlot->confidence = 0.0f;
+                workSlot->prototypeSim = 0.0f;
+                strncpy(workSlot->reason,
+                        cfg.discoveryMode ? "Discovery capture" : baseline.reason,
+                        sizeof(workSlot->reason) - 1);
+            }
+        }
+
+        workSlot->publishedMqtt = acceptedDetection;
+        uint32_t savedId = saveEventSlot(*workSlot);
+
+        if (acceptedDetection) {
+            g_chimeCount++;
+            g_lastChime = String(workSlot->predictedClass);
+            g_lastDetectTime = millis();
+            g_lastBtnPressTime = millis();
+            g_lastDetectMaxAmp = captureMaxAmpOverall;
+
+            strncpy(g_publishType, workSlot->predictedClass, sizeof(g_publishType) - 1);
+            g_publishType[sizeof(g_publishType) - 1] = '\0';
+            g_publishConfidence = workSlot->confidence;
+            g_publishEventId = savedId;
+            g_pendingPublish = true;
+
+            Serial.printf("=== DETECTED [%s] id=%lu conf=%.2f sim=%.2f (%s) ===\n",
+                          workSlot->predictedClass, (unsigned long)savedId,
+                          workSlot->confidence, workSlot->prototypeSim, workSlot->reason);
+        } else {
+            g_lastCandidateTime = millis();
+            strncpy(g_candidateType, workSlot->predictedClass, sizeof(g_candidateType) - 1);
+            g_candidateType[sizeof(g_candidateType) - 1] = '\0';
+            g_candidateConfidence = workSlot->confidence;
+            g_candidateEventId = savedId;
+            g_pendingCandidatePublish = true;
+
+            Serial.printf("--- CANDIDATE/BLOCKED [%s] id=%lu (%s) ---\n",
+                          workSlot->predictedClass, (unsigned long)savedId, workSlot->reason);
+        }
+
+        resetBaselineTracker(baseline);
     }
 }
 
 // ============================================================
-// OLED 描画タスク
+// OLED 描画タスク (Core 0, Priority 1, モノクロ仕様厳守)
 // ============================================================
 void oledDisplayTask(void *pvParameters) {
     esp_task_wdt_add(NULL);
@@ -630,7 +968,6 @@ void oledDisplayTask(void *pvParameters) {
         esp_task_wdt_reset();
         vTaskDelay(pdMS_TO_TICKS(200));
 
-        // 30秒経過したら画面を消灯して処理をスキップ
         if (millis() - g_lastBtnPressTime > 30000) {
             if (!isSleeping) {
                 canvas.fillScreen(TFT_BLACK);
@@ -641,23 +978,36 @@ void oledDisplayTask(void *pvParameters) {
         }
         isSleeping = false;
 
+        bool mlOn = false;
+        uint32_t modelVer = 0;
+        if (xSemaphoreTake(g_modelMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+            mlOn = g_mlModel && g_mlModel->loaded;
+            if (mlOn) modelVer = g_mlModel->version;
+            xSemaphoreGive(g_modelMutex);
+        }
+        bool discOn = g_runtimeConfig.discoveryMode;
+
         canvas.fillScreen(TFT_BLACK);
         canvas.setTextColor(TFT_WHITE);
-        
+
         canvas.setTextSize(1);
         canvas.setCursor(0, 0);
-        canvas.print("Chime Detect");
-        
-        // カウンタを右上に表示
+        if (discOn) {
+            canvas.print("DISCOVER");
+        } else if (mlOn) {
+            canvas.printf("ML v%lu", (unsigned long)modelVer);
+        } else {
+            canvas.print("Chime Base");
+        }
+
         canvas.setCursor(canvas.width() - 45, 0);
         canvas.printf("Cnt:%d", g_chimeCount);
 
         canvas.drawFastHLine(0, 10, canvas.width(), TFT_WHITE);
-        
+
         canvas.setCursor(0, 14);
         canvas.printf("IP: %s", g_ipAddress.c_str());
 
-        // 検知ステータス (直近の検知結果を5秒間大きく表示)
         if (millis() - g_lastDetectTime < 5000 && g_lastDetectTime > 0) {
             canvas.setTextColor(TFT_WHITE);
             canvas.setTextSize(2);
@@ -672,7 +1022,6 @@ void oledDisplayTask(void *pvParameters) {
             canvas.printf("Last : %s", g_lastChime.c_str());
         }
 
-        // リアルタイム情報
         canvas.setTextColor(TFT_WHITE);
         canvas.setTextSize(1);
         canvas.setCursor(0, 44);
@@ -685,10 +1034,69 @@ void oledDisplayTask(void *pvParameters) {
 }
 
 // ============================================================
+// JSONシリアライズヘルパー
+// ============================================================
+static void appendEventJson(JsonObject &obj, const EventSlot &e, bool includeFeatures) {
+    obj["id"] = e.id;
+    obj["boot_id"] = g_bootId;
+    obj["datetime"] = e.datetimeStr;
+    obj["uptime_sec"] = e.uptimeSec;
+    obj["time"] = e.timeStr;
+    obj["predicted_class"] = e.predictedClass;
+    obj["result"] = e.predictedClass;
+    obj["baseline_result"] = e.baselineResult;
+    obj["reason"] = e.reason;
+    obj["confidence"] = roundf(e.confidence * 10000.0f) / 10000.0f;
+    obj["prototype_sim"] = roundf(e.prototypeSim * 10000.0f) / 10000.0f;
+    obj["published_mqtt"] = e.publishedMqtt;
+    obj["total_duration_ms"] = e.totalDurationMs;
+    obj["ding1_chunks"] = e.ding1Chunks;
+    obj["dong1_chunks"] = e.dong1Chunks;
+    obj["ding1_max_amp"] = roundf(e.ding1MaxAmp * 10.0f) / 10.0f;
+    obj["ding2_interval_ms"] = e.ding2IntervalMs;
+    obj["ding2_chunks"] = e.ding2Chunks;
+    obj["ding2_max_amp"] = roundf(e.ding2MaxAmp * 10.0f) / 10.0f;
+    obj["dong2_detected"] = e.dong2Detected;
+    obj["max_amp_overall"] = roundf(e.maxAmpOverall * 10.0f) / 10.0f;
+    obj["timeline"] = e.timeline;
+    obj["has_wav"] = e.hasWav;
+    if (includeFeatures) {
+        JsonArray fArr = obj["features"].to<JsonArray>();
+        for (size_t i = 0; i < FEATURE_DIM; i++) {
+            fArr.add(roundf(e.features[i] * 100000.0f) / 100000.0f);
+        }
+    }
+}
+
+// ============================================================
 // Web サーバー初期化
 // ============================================================
 void setupWebServer() {
     webServer.on("/", HTTP_GET, []() {
+        RuntimeConfig cfg;
+        if (xSemaphoreTake(g_configMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            cfg = g_runtimeConfig;
+            xSemaphoreGive(g_configMutex);
+        } else {
+            cfg = g_runtimeConfig;
+        }
+
+        bool mlLoaded = false;
+        uint32_t modelVer = 0;
+        String classesLabel = "Genkan, Entrance (Baseline)";
+        if (xSemaphoreTake(g_modelMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            mlLoaded = g_mlModel && g_mlModel->loaded;
+            if (mlLoaded) {
+                modelVer = g_mlModel->version;
+                classesLabel = "";
+                for (uint8_t c = 0; c < g_mlModel->numClasses; c++) {
+                    if (c > 0) classesLabel += ", ";
+                    classesLabel += g_mlModel->classes[c];
+                }
+            }
+            xSemaphoreGive(g_modelMutex);
+        }
+
         String html;
         html.reserve(8192);
         html += "<!DOCTYPE html><html lang=\"ja\"><head><meta charset=\"UTF-8\">";
@@ -698,91 +1106,81 @@ void setupWebServer() {
         html += ":root { --bg: #0f172a; --card: #1e293b; --text: #f8fafc; --sub: #94a3b8; --border: #334155; --accent: #38bdf8; }";
         html += "* { box-sizing: border-box; margin: 0; padding: 0; }";
         html += "body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: var(--bg); color: var(--text); padding: 20px; line-height: 1.5; }";
-        html += ".container { max-width: 1100px; margin: 0 auto; }";
+        html += ".container { max-width: 1150px; margin: 0 auto; }";
         html += "header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; flex-wrap: wrap; gap: 12px; }";
         html += "h1 { font-size: 1.5rem; color: var(--accent); }";
         html += ".grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; margin-bottom: 20px; }";
         html += ".card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }";
         html += ".card-title { font-size: 0.75rem; color: var(--sub); text-transform: uppercase; margin-bottom: 4px; }";
-        html += ".card-val { font-size: 1.2rem; font-weight: bold; }";
+        html += ".card-val { font-size: 1.1rem; font-weight: bold; }";
         html += ".actions { display: flex; gap: 10px; margin-bottom: 20px; flex-wrap: wrap; }";
         html += ".btn { display: inline-flex; align-items: center; padding: 8px 16px; border-radius: 6px; font-size: 0.85rem; font-weight: 600; text-decoration: none; cursor: pointer; border: none; }";
-        html += ".btn-pri { background: #0284c7; color: white; } .btn-pri:hover { background: #0369a1; }";
-        html += ".btn-sec { background: #334155; color: white; } .btn-sec:hover { background: #475569; }";
-        html += ".btn-dan { background: #dc2626; color: white; } .btn-dan:hover { background: #b91c1c; }";
+        html += ".btn-pri { background: #0284c7; color: white; } .btn-sec { background: #334155; color: white; } .btn-dan { background: #dc2626; color: white; }";
         html += "table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 0.82rem; }";
         html += "th, td { padding: 9px 10px; text-align: left; border-bottom: 1px solid var(--border); }";
         html += "th { background: #162032; color: var(--sub); font-weight: 600; }";
-        html += "tr:hover { background: rgba(255,255,255,0.02); }";
         html += ".badge { display: inline-block; padding: 2px 7px; border-radius: 4px; font-weight: bold; font-size: 0.75rem; }";
         html += ".badge-ent { background: rgba(16,185,129,0.2); color: #34d399; border: 1px solid rgba(16,185,129,0.4); }";
         html += ".badge-gen { background: rgba(245,158,11,0.2); color: #fbbf24; border: 1px solid rgba(245,158,11,0.4); }";
-        html += ".badge-abt { background: rgba(148,163,184,0.15); color: #94a3b8; border: 1px solid rgba(148,163,184,0.4); }";
+        html += ".badge-noi { background: rgba(148,163,184,0.15); color: #94a3b8; border: 1px solid rgba(148,163,184,0.4); }";
+        html += ".badge-oth { background: rgba(56,189,248,0.2); color: #38bdf8; border: 1px solid rgba(56,189,248,0.4); }";
         html += ".tl-code { font-family: monospace; font-size: 0.75rem; color: #a5b4fc; background: #0b1120; padding: 3px 6px; border-radius: 4px; display: block; overflow-x: auto; white-space: nowrap; max-width: 280px; }";
         html += "</style></head><body><div class=\"container\">";
-        
-        html += "<header><div><h1>🔔 Chime Detect Dashboard</h1>";
-        html += "<p style=\"color:var(--sub);font-size:0.85rem;\">Atom VoiceS3R Hybrid Recognition System</p></div>";
-        html += "<div><a href=\"/\" class=\"btn btn-sec\">🔄 Refresh</a></div></header>";
-        
+
+        html += "<header><div><h1>Atom VoiceS3R Edge-ML Node</h1>";
+        html += "<p style=\"color:var(--sub);font-size:0.85rem;\">Classes: " + classesLabel + "</p></div>";
+        html += "<div style=\"display:flex;gap:8px;\"><a href=\"/ota\" class=\"btn btn-sec\">Firmware OTA</a><a href=\"/\" class=\"btn btn-sec\">Refresh</a></div></header>";
+
         unsigned long upSec = millis() / 1000;
         char upStr[32];
         snprintf(upStr, sizeof(upStr), "%02luh %02lum %02lus", upSec / 3600, (upSec % 3600) / 60, upSec % 60);
-        String curTimeStr = getFormattedDateTime();
-        
+
         html += "<div class=\"grid\">";
-        html += "<div class=\"card\"><div class=\"card-title\">Current Time (JST)</div><div class=\"card-val\" style=\"font-size:1.05rem;\">" + curTimeStr + "</div></div>";
-        html += "<div class=\"card\"><div class=\"card-title\">IP Address</div><div class=\"card-val\">" + g_ipAddress + "</div></div>";
-        html += "<div class=\"card\"><div class=\"card-title\">Uptime</div><div class=\"card-val\">" + String(upStr) + "</div></div>";
+        html += "<div class=\"card\"><div class=\"card-title\">Current Time (JST)</div><div class=\"card-val\">" + getFormattedDateTime() + "</div></div>";
+        html += "<div class=\"card\"><div class=\"card-title\">IP / Uptime</div><div class=\"card-val\">" + g_ipAddress + " (" + String(upStr) + ")</div></div>";
+        html += "<div class=\"card\"><div class=\"card-title\">Inference Engine</div><div class=\"card-val\">" + String(mlLoaded && cfg.mlEnabled ? ("Edge-ML v" + String(modelVer)) : "Baseline Rules") + (cfg.discoveryMode ? " [DISCOVERY]" : "") + "</div></div>";
         html += "<div class=\"card\"><div class=\"card-title\">Detections (Last)</div><div class=\"card-val\">" + String(g_chimeCount) + " (" + g_lastChime + ")</div></div>";
-        html += "<div class=\"card\"><div class=\"card-title\">Heap / RSSI</div><div class=\"card-val\">" + String(ESP.getFreeHeap() / 1024) + " KB / " + String(WiFi.RSSI()) + " dBm</div></div>";
+        html += "<div class=\"card\"><div class=\"card-title\">Heap / PSRAM / RSSI</div><div class=\"card-val\">" + String(ESP.getFreeHeap() / 1024) + "K / " + String(ESP.getFreePsram() / 1024) + "K / " + String(WiFi.RSSI()) + "dBm</div></div>";
         html += "</div>";
-        
+
         html += "<div class=\"actions\">";
-        html += "<a href=\"/logs.csv\" class=\"btn btn-pri\" download>📥 Download CSV</a>";
-        html += "<a href=\"/logs.json\" class=\"btn btn-pri\" download>📥 Download JSON</a>";
-        html += "<a href=\"/clear\" onclick=\"return confirm('ログを消去しますか？');\" class=\"btn btn-dan\">🗑️ Clear Logs</a>";
+        html += "<a href=\"/logs.csv\" class=\"btn btn-pri\" download>Download CSV</a>";
+        html += "<a href=\"/logs.json\" class=\"btn btn-pri\" download>Download JSON</a>";
+        html += "<a href=\"/api/status\" class=\"btn btn-sec\">API Status</a>";
+        html += "<a href=\"/clear\" onclick=\"return confirm('ログを消去しますか？');\" class=\"btn btn-dan\">Clear Logs</a>";
         html += "</div>";
-        
+
         html += "<div class=\"card\" style=\"overflow-x:auto;\">";
-        html += "<h2 style=\"font-size:1.05rem;margin-bottom:8px;\">Recent Detections (Max " + String(MAX_LOG_ENTRIES) + " in RAM)</h2>";
-        
-        if (g_logCount == 0) {
-            html += "<p style=\"color:var(--sub);padding:16px 0;\">No chime events recorded yet. Waiting for chime sound...</p>";
+        html += "<h2 style=\"font-size:1.05rem;margin-bottom:8px;\">Buffered Events (Max " + String(MAX_EVENT_SLOTS) + " in PSRAM)</h2>";
+
+        if (g_eventCount == 0) {
+            html += "<p style=\"color:var(--sub);padding:16px 0;\">No audio events recorded yet.</p>";
         } else {
             html += "<table><thead><tr>";
-            html += "<th>#</th><th>Date / Time</th><th>Result</th><th>Reason</th><th>Total</th><th>Ding2 Int</th><th>Ding1 Ch/Amp</th><th>Ding2 Ch/Amp</th><th>Timeline</th>";
+            html += "<th>#</th><th>Date / Time</th><th>Predicted</th><th>Baseline</th><th>Conf / Sim</th><th>Reason</th><th>Audio</th><th>Timeline</th>";
             html += "</tr></thead><tbody>";
-            
-            if (g_logMutex && xSemaphoreTake(g_logMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-                size_t displayCount = (g_logCount < MAX_LOG_ENTRIES) ? g_logCount : MAX_LOG_ENTRIES;
+
+            if (g_logMutex && xSemaphoreTake(g_logMutex, pdMS_TO_TICKS(150)) == pdTRUE) {
+                size_t displayCount = (g_eventCount < MAX_EVENT_SLOTS) ? g_eventCount : MAX_EVENT_SLOTS;
                 for (size_t i = 0; i < displayCount; i++) {
-                    size_t idx = (g_logCount - 1 - i) % MAX_LOG_ENTRIES;
-                    const ChimeLogEntry &e = g_logEntries[idx];
-                    
+                    size_t idx = (g_eventCount - 1 - i) % MAX_EVENT_SLOTS;
+                    const EventSlot &e = g_eventSlots[idx];
                     html += "<tr>";
                     html += "<td>" + String(e.id) + "</td>";
                     html += "<td style=\"white-space:nowrap;\">" + String(e.datetimeStr) + "</td>";
-                    if (strcmp(e.result, "Entrance") == 0) {
+                    if (strcmp(e.predictedClass, "Entrance") == 0) {
                         html += "<td><span class=\"badge badge-ent\">Entrance</span></td>";
-                    } else if (strcmp(e.result, "Abort") == 0) {
-                        html += "<td><span class=\"badge badge-abt\">Abort</span></td>";
-                    } else {
+                    } else if (strcmp(e.predictedClass, "Genkan") == 0) {
                         html += "<td><span class=\"badge badge-gen\">Genkan</span></td>";
+                    } else if (strcmp(e.predictedClass, "Noise") == 0) {
+                        html += "<td><span class=\"badge badge-noi\">Noise</span></td>";
+                    } else {
+                        html += "<td><span class=\"badge badge-oth\">" + String(e.predictedClass) + "</span></td>";
                     }
+                    html += "<td>" + String(e.baselineResult) + "</td>";
+                    html += "<td>" + String(e.confidence, 2) + " / " + String(e.prototypeSim, 2) + "</td>";
                     html += "<td>" + String(e.reason) + "</td>";
-                    html += "<td>" + String(e.totalDurationMs) + "ms</td>";
-                    if (e.ding2IntervalMs > 0) {
-                        html += "<td>" + String(e.ding2IntervalMs) + "ms</td>";
-                    } else {
-                        html += "<td style=\"color:var(--sub);\">-</td>";
-                    }
-                    html += "<td>" + String(e.ding1Chunks) + "ch/" + String((int)e.ding1MaxAmp) + "</td>";
-                    if (e.ding2Chunks > 0) {
-                        html += "<td>" + String(e.ding2Chunks) + "ch/" + String((int)e.ding2MaxAmp) + " (" + (e.dong2Detected ? "Dong OK" : "Dong -") + ")</td>";
-                    } else {
-                        html += "<td style=\"color:var(--sub);\">-</td>";
-                    }
+                    html += "<td>" + (e.hasWav ? ("<a href=\"/api/events/audio?id=" + String(e.id) + "\" class=\"btn btn-sec\" style=\"padding:3px 8px;font-size:0.75rem;\">WAV</a>") : "-") + "</td>";
                     html += "<td><code class=\"tl-code\">" + String(e.timeline) + "</code></td>";
                     html += "</tr>";
                 }
@@ -790,7 +1188,6 @@ void setupWebServer() {
             }
             html += "</tbody></table>";
         }
-        
         html += "</div></div></body></html>";
         webServer.send(200, "text/html", html);
     });
@@ -798,82 +1195,444 @@ void setupWebServer() {
     webServer.on("/logs.csv", HTTP_GET, []() {
         String csv;
         csv.reserve(4096);
-        csv = "id,datetime,uptime_sec,result,reason,total_duration_ms,ding1_chunks,dong1_chunks,ding1_max_amp,ding2_interval_ms,ding2_chunks,ding2_max_amp,dong2_detected,max_amp_overall,timeline\r\n";
-        
-        if (g_logMutex && xSemaphoreTake(g_logMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-            size_t count = (g_logCount < MAX_LOG_ENTRIES) ? g_logCount : MAX_LOG_ENTRIES;
-            size_t startIdx = (g_logCount > MAX_LOG_ENTRIES) ? (g_logCount % MAX_LOG_ENTRIES) : 0;
+        csv = "id,datetime,uptime_sec,result,baseline_result,confidence,prototype_sim,reason,total_duration_ms,ding1_chunks,dong1_chunks,ding1_max_amp,ding2_interval_ms,ding2_chunks,ding2_max_amp,dong2_detected,max_amp_overall,timeline\r\n";
+
+        if (g_logMutex && xSemaphoreTake(g_logMutex, pdMS_TO_TICKS(150)) == pdTRUE) {
+            size_t count = (g_eventCount < MAX_EVENT_SLOTS) ? g_eventCount : MAX_EVENT_SLOTS;
+            size_t startIdx = (g_eventCount > MAX_EVENT_SLOTS) ? (g_eventCount % MAX_EVENT_SLOTS) : 0;
             for (size_t i = 0; i < count; i++) {
-                size_t idx = (startIdx + i) % MAX_LOG_ENTRIES;
-                const ChimeLogEntry &e = g_logEntries[idx];
-                csv += String(e.id) + ",";
-                csv += "\"" + String(e.datetimeStr) + "\",";
-                csv += String(e.uptimeSec) + ",";
-                csv += "\"" + String(e.result) + "\",";
-                csv += "\"" + String(e.reason) + "\",";
-                csv += String(e.totalDurationMs) + ",";
-                csv += String(e.ding1Chunks) + ",";
-                csv += String(e.dong1Chunks) + ",";
-                csv += String((int)e.ding1MaxAmp) + ",";
-                csv += String(e.ding2IntervalMs) + ",";
-                csv += String(e.ding2Chunks) + ",";
-                csv += String((int)e.ding2MaxAmp) + ",";
-                csv += String(e.dong2Detected ? "true" : "false") + ",";
-                csv += String((int)e.maxAmpOverall) + ",";
+                size_t idx = (startIdx + i) % MAX_EVENT_SLOTS;
+                const EventSlot &e = g_eventSlots[idx];
+                csv += String(e.id) + ",\"" + String(e.datetimeStr) + "\"," + String(e.uptimeSec) + ",";
+                csv += "\"" + String(e.predictedClass) + "\",\"" + String(e.baselineResult) + "\",";
+                csv += String(e.confidence, 3) + "," + String(e.prototypeSim, 3) + ",";
+                csv += "\"" + String(e.reason) + "\"," + String(e.totalDurationMs) + ",";
+                csv += String(e.ding1Chunks) + "," + String(e.dong1Chunks) + "," + String((int)e.ding1MaxAmp) + ",";
+                csv += String(e.ding2IntervalMs) + "," + String(e.ding2Chunks) + "," + String((int)e.ding2MaxAmp) + ",";
+                csv += String(e.dong2Detected ? "true" : "false") + "," + String((int)e.maxAmpOverall) + ",";
                 csv += "\"" + String(e.timeline) + "\"\r\n";
             }
             xSemaphoreGive(g_logMutex);
         }
-        
         webServer.sendHeader("Content-Disposition", "attachment; filename=\"chime_logs.csv\"");
         webServer.send(200, "text/csv; charset=utf-8", csv);
     });
 
     webServer.on("/logs.json", HTTP_GET, []() {
-        String json;
-        json.reserve(4096);
-        json = "[\r\n";
-        if (g_logMutex && xSemaphoreTake(g_logMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-            size_t count = (g_logCount < MAX_LOG_ENTRIES) ? g_logCount : MAX_LOG_ENTRIES;
-            size_t startIdx = (g_logCount > MAX_LOG_ENTRIES) ? (g_logCount % MAX_LOG_ENTRIES) : 0;
+        JsonDocument doc;
+        JsonArray arr = doc.to<JsonArray>();
+        if (g_logMutex && xSemaphoreTake(g_logMutex, pdMS_TO_TICKS(150)) == pdTRUE) {
+            size_t count = (g_eventCount < MAX_EVENT_SLOTS) ? g_eventCount : MAX_EVENT_SLOTS;
+            size_t startIdx = (g_eventCount > MAX_EVENT_SLOTS) ? (g_eventCount % MAX_EVENT_SLOTS) : 0;
             for (size_t i = 0; i < count; i++) {
-                size_t idx = (startIdx + i) % MAX_LOG_ENTRIES;
-                const ChimeLogEntry &e = g_logEntries[idx];
-                json += "  {\r\n";
-                json += "    \"id\": " + String(e.id) + ",\r\n";
-                json += "    \"datetime\": \"" + String(e.datetimeStr) + "\",\r\n";
-                json += "    \"uptime_sec\": " + String(e.uptimeSec) + ",\r\n";
-                json += "    \"time\": \"" + String(e.timeStr) + "\",\r\n";
-                json += "    \"result\": \"" + String(e.result) + "\",\r\n";
-                json += "    \"reason\": \"" + String(e.reason) + "\",\r\n";
-                json += "    \"total_duration_ms\": " + String(e.totalDurationMs) + ",\r\n";
-                json += "    \"ding1_chunks\": " + String(e.ding1Chunks) + ",\r\n";
-                json += "    \"dong1_chunks\": " + String(e.dong1Chunks) + ",\r\n";
-                json += "    \"ding1_max_amp\": " + String(e.ding1MaxAmp, 1) + ",\r\n";
-                json += "    \"ding2_interval_ms\": " + String(e.ding2IntervalMs) + ",\r\n";
-                json += "    \"ding2_chunks\": " + String(e.ding2Chunks) + ",\r\n";
-                json += "    \"ding2_max_amp\": " + String(e.ding2MaxAmp, 1) + ",\r\n";
-                json += "    \"dong2_detected\": " + String(e.dong2Detected ? "true" : "false") + ",\r\n";
-                json += "    \"max_amp_overall\": " + String(e.maxAmpOverall, 1) + ",\r\n";
-                json += "    \"timeline\": \"" + String(e.timeline) + "\"\r\n";
-                json += "  }" + String(i + 1 < count ? "," : "") + "\r\n";
+                size_t idx = (startIdx + i) % MAX_EVENT_SLOTS;
+                JsonObject obj = arr.add<JsonObject>();
+                appendEventJson(obj, g_eventSlots[idx], false);
             }
             xSemaphoreGive(g_logMutex);
         }
-        json += "]\r\n";
-        
+        String out;
+        serializeJsonPretty(doc, out);
         webServer.sendHeader("Content-Disposition", "attachment; filename=\"chime_logs.json\"");
-        webServer.send(200, "application/json", json);
+        webServer.send(200, "application/json", out);
     });
 
     webServer.on("/clear", []() {
-        if (g_logMutex && xSemaphoreTake(g_logMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-            g_logCount = 0;
+        if (g_logMutex && xSemaphoreTake(g_logMutex, pdMS_TO_TICKS(150)) == pdTRUE) {
+            g_eventCount = 0;
             xSemaphoreGive(g_logMutex);
         }
         webServer.sendHeader("Location", "/");
         webServer.send(302, "text/plain", "Cleared");
     });
+
+    webServer.on("/api/status", HTTP_GET, []() {
+        RuntimeConfig cfg;
+        if (xSemaphoreTake(g_configMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            cfg = g_runtimeConfig;
+            xSemaphoreGive(g_configMutex);
+        } else {
+            cfg = g_runtimeConfig;
+        }
+
+        JsonDocument doc;
+        doc["boot_id"] = g_bootId;
+        doc["device_id"] = DEVICE_ID;
+        doc["ip"] = g_ipAddress;
+        doc["datetime"] = getFormattedDateTime();
+        doc["uptime_sec"] = (uint32_t)(millis() / 1000);
+        doc["rssi"] = WiFi.RSSI();
+        doc["free_heap"] = ESP.getFreeHeap();
+        doc["free_psram"] = ESP.getFreePsram();
+        doc["ml_enabled"] = cfg.mlEnabled;
+        doc["discovery_mode"] = cfg.discoveryMode;
+
+        uint32_t discRem = 0;
+        if (cfg.discoveryMode) {
+            unsigned long elapsedSec = (millis() - cfg.discoveryStartedMs) / 1000UL;
+            discRem = (elapsedSec < cfg.discoveryTimeoutSec) ? (cfg.discoveryTimeoutSec - (uint32_t)elapsedSec) : 0;
+        }
+        doc["discovery_remaining_sec"] = discRem;
+        doc["chime_count"] = g_chimeCount;
+        doc["last_chime"] = g_lastChime;
+
+        if (xSemaphoreTake(g_modelMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            doc["model_loaded"] = g_mlModel && g_mlModel->loaded;
+            doc["model_version"] = (g_mlModel && g_mlModel->loaded) ? g_mlModel->version : 0;
+            doc["trained_at"] = (g_mlModel && g_mlModel->loaded) ? g_mlModel->trainedAt : "";
+            doc["trigger_band_mask"] = (g_mlModel && g_mlModel->loaded) ? g_mlModel->triggerBandMask : (1u << 5);
+            JsonArray clsArr = doc["classes"].to<JsonArray>();
+            if (g_mlModel && g_mlModel->loaded) {
+                for (uint8_t c = 0; c < g_mlModel->numClasses; c++) {
+                    clsArr.add(g_mlModel->classes[c]);
+                }
+            } else {
+                clsArr.add("Noise");
+                clsArr.add("Genkan");
+                clsArr.add("Entrance");
+            }
+            xSemaphoreGive(g_modelMutex);
+        }
+
+        if (g_logMutex && xSemaphoreTake(g_logMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            size_t count = (g_eventCount < MAX_EVENT_SLOTS) ? g_eventCount : MAX_EVENT_SLOTS;
+            doc["buffered_events"] = count;
+            doc["latest_event_id"] = (g_eventCount > 0) ? (g_eventNextId - 1) : 0;
+            xSemaphoreGive(g_logMutex);
+        }
+
+        String out;
+        serializeJson(doc, out);
+        webServer.send(200, "application/json", out);
+    });
+
+    webServer.on("/api/events", HTTP_GET, []() {
+        uint32_t sinceId = 0;
+        if (webServer.hasArg("since_id")) {
+            sinceId = (uint32_t)webServer.arg("since_id").toInt();
+        }
+
+        JsonDocument doc;
+        doc["boot_id"] = g_bootId;
+        doc["device_id"] = DEVICE_ID;
+        JsonArray arr = doc["events"].to<JsonArray>();
+
+        if (g_logMutex && xSemaphoreTake(g_logMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+            size_t count = (g_eventCount < MAX_EVENT_SLOTS) ? g_eventCount : MAX_EVENT_SLOTS;
+            size_t startIdx = (g_eventCount > MAX_EVENT_SLOTS) ? (g_eventCount % MAX_EVENT_SLOTS) : 0;
+            for (size_t i = 0; i < count; i++) {
+                size_t idx = (startIdx + i) % MAX_EVENT_SLOTS;
+                const EventSlot &e = g_eventSlots[idx];
+                if (e.id > sinceId) {
+                    JsonObject obj = arr.add<JsonObject>();
+                    appendEventJson(obj, e, true);
+                }
+            }
+            xSemaphoreGive(g_logMutex);
+        }
+
+        String out;
+        serializeJson(doc, out);
+        webServer.send(200, "application/json", out);
+    });
+
+    webServer.on("/api/events/audio", HTTP_GET, []() {
+        if (!webServer.hasArg("id")) {
+            webServer.send(400, "application/json", "{\"error\":\"missing id\"}");
+            return;
+        }
+        uint32_t targetId = (uint32_t)webServer.arg("id").toInt();
+        bool found = false;
+
+        if (g_logMutex && xSemaphoreTake(g_logMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+            size_t count = (g_eventCount < MAX_EVENT_SLOTS) ? g_eventCount : MAX_EVENT_SLOTS;
+            size_t startIdx = (g_eventCount > MAX_EVENT_SLOTS) ? (g_eventCount % MAX_EVENT_SLOTS) : 0;
+            for (size_t i = 0; i < count; i++) {
+                size_t idx = (startIdx + i) % MAX_EVENT_SLOTS;
+                if (g_eventSlots[idx].id == targetId && g_eventSlots[idx].hasWav) {
+                    memcpy(g_httpWavScratch, g_eventSlots[idx].pcm, EVENT_WAV_SAMPLES * sizeof(int16_t));
+                    found = true;
+                    break;
+                }
+            }
+            xSemaphoreGive(g_logMutex);
+        }
+
+        if (!found) {
+            webServer.send(404, "application/json", "{\"error\":\"audio not found\"}");
+            return;
+        }
+
+        const uint32_t dataBytes = EVENT_WAV_SAMPLES * sizeof(int16_t);
+        const uint32_t riffSize = 36 + dataBytes;
+        const uint32_t sampleRate = AUDIO_SAMPLE_RATE;
+        const uint32_t byteRate = AUDIO_SAMPLE_RATE * 2;
+        uint8_t header[44] = {
+            'R', 'I', 'F', 'F',
+            (uint8_t)(riffSize & 0xFF), (uint8_t)((riffSize >> 8) & 0xFF), (uint8_t)((riffSize >> 16) & 0xFF), (uint8_t)((riffSize >> 24) & 0xFF),
+            'W', 'A', 'V', 'E',
+            'f', 'm', 't', ' ',
+            16, 0, 0, 0,
+            1, 0,
+            1, 0,
+            (uint8_t)(sampleRate & 0xFF), (uint8_t)((sampleRate >> 8) & 0xFF), (uint8_t)((sampleRate >> 16) & 0xFF), (uint8_t)((sampleRate >> 24) & 0xFF),
+            (uint8_t)(byteRate & 0xFF), (uint8_t)((byteRate >> 8) & 0xFF), (uint8_t)((byteRate >> 16) & 0xFF), (uint8_t)((byteRate >> 24) & 0xFF),
+            2, 0,
+            16, 0,
+            'd', 'a', 't', 'a',
+            (uint8_t)(dataBytes & 0xFF), (uint8_t)((dataBytes >> 8) & 0xFF), (uint8_t)((dataBytes >> 16) & 0xFF), (uint8_t)((dataBytes >> 24) & 0xFF)
+        };
+
+        webServer.setContentLength(44 + dataBytes);
+        webServer.send(200, "audio/wav", "");
+        WiFiClient client = webServer.client();
+        client.write(header, 44);
+
+        const uint8_t *pcmBytes = (const uint8_t *)g_httpWavScratch;
+        size_t sent = 0;
+        while (sent < dataBytes && client.connected()) {
+            esp_task_wdt_reset();
+            size_t chunk = (dataBytes - sent > 4096) ? 4096 : (dataBytes - sent);
+            size_t w = client.write(pcmBytes + sent, chunk);
+            if (w == 0) {
+                delay(2);
+                w = client.write(pcmBytes + sent, chunk);
+                if (w == 0) break;
+            }
+            sent += w;
+            delay(1);
+        }
+    });
+
+    webServer.on("/api/config", HTTP_GET, []() {
+        RuntimeConfig cfg;
+        if (xSemaphoreTake(g_configMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            cfg = g_runtimeConfig;
+            xSemaphoreGive(g_configMutex);
+        } else {
+            cfg = g_runtimeConfig;
+        }
+        JsonDocument doc;
+        doc["ml_enabled"] = cfg.mlEnabled;
+        doc["amp_threshold_start"] = cfg.ampThresholdStart;
+        doc["amp_threshold_continue"] = cfg.ampThresholdContinue;
+        doc["amp_threshold_ding2"] = cfg.ampThresholdDing2;
+        doc["discovery_amp_threshold"] = cfg.discoveryAmpThreshold;
+        doc["cooldown_ms"] = cfg.cooldownMs;
+        doc["discovery_mode"] = cfg.discoveryMode;
+        doc["discovery_timeout_sec"] = cfg.discoveryTimeoutSec;
+        String out;
+        serializeJson(doc, out);
+        webServer.send(200, "application/json", out);
+    });
+
+    webServer.on("/api/config", HTTP_POST, []() {
+        JsonDocument doc;
+        DeserializationError err = deserializeJson(doc, webServer.arg("plain"));
+        if (err) {
+            webServer.send(400, "application/json", "{\"error\":\"invalid json\"}");
+            return;
+        }
+
+        bool persistNeeded = false;
+        if (xSemaphoreTake(g_configMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+            if (doc["ml_enabled"].is<bool>()) {
+                g_runtimeConfig.mlEnabled = doc["ml_enabled"].as<bool>();
+                persistNeeded = true;
+            }
+            if (doc["amp_threshold_start"].is<float>()) {
+                g_runtimeConfig.ampThresholdStart = doc["amp_threshold_start"].as<float>();
+                persistNeeded = true;
+            }
+            if (doc["amp_threshold_continue"].is<float>()) {
+                g_runtimeConfig.ampThresholdContinue = doc["amp_threshold_continue"].as<float>();
+                persistNeeded = true;
+            }
+            if (doc["amp_threshold_ding2"].is<float>()) {
+                g_runtimeConfig.ampThresholdDing2 = doc["amp_threshold_ding2"].as<float>();
+                persistNeeded = true;
+            }
+            if (doc["discovery_amp_threshold"].is<float>()) {
+                g_runtimeConfig.discoveryAmpThreshold = doc["discovery_amp_threshold"].as<float>();
+                persistNeeded = true;
+            }
+            if (doc["cooldown_ms"].is<uint32_t>()) {
+                g_runtimeConfig.cooldownMs = doc["cooldown_ms"].as<uint32_t>();
+                persistNeeded = true;
+            }
+            if (doc["discovery_timeout_sec"].is<uint32_t>()) {
+                uint32_t t = doc["discovery_timeout_sec"].as<uint32_t>();
+                if (t >= 30 && t <= 3600) g_runtimeConfig.discoveryTimeoutSec = t;
+            }
+            if (doc["discovery_mode"].is<bool>()) {
+                g_runtimeConfig.discoveryMode = doc["discovery_mode"].as<bool>();
+                if (g_runtimeConfig.discoveryMode) {
+                    g_runtimeConfig.discoveryStartedMs = millis();
+                }
+            }
+            xSemaphoreGive(g_configMutex);
+        }
+
+        if (persistNeeded) {
+            saveRuntimeConfigToFs();
+        }
+
+        JsonDocument resp;
+        resp["ok"] = true;
+        resp["ml_enabled"] = g_runtimeConfig.mlEnabled;
+        resp["discovery_mode"] = g_runtimeConfig.discoveryMode;
+        resp["discovery_timeout_sec"] = g_runtimeConfig.discoveryTimeoutSec;
+        String out;
+        serializeJson(resp, out);
+        webServer.send(200, "application/json", out);
+    });
+
+    webServer.on("/api/model", HTTP_GET, []() {
+        if (!g_littleFsReady || !LittleFS.exists("/model.json")) {
+            webServer.send(404, "application/json", "{\"error\":\"no model stored\"}");
+            return;
+        }
+        File f = LittleFS.open("/model.json", FILE_READ);
+        if (!f) {
+            webServer.send(500, "application/json", "{\"error\":\"failed to open model\"}");
+            return;
+        }
+        webServer.streamFile(f, "application/json");
+        f.close();
+    });
+
+    webServer.on("/api/model", HTTP_POST, []() {
+        String body = webServer.arg("plain");
+        if (body.length() == 0) {
+            webServer.send(400, "application/json", "{\"error\":\"empty body\"}");
+            return;
+        }
+
+        MlModel *tmp = (MlModel *)(psramFound() ? ps_malloc(sizeof(MlModel)) : malloc(sizeof(MlModel)));
+        if (!tmp) {
+            webServer.send(500, "application/json", "{\"error\":\"oom\"}");
+            return;
+        }
+        char errMsg[96] = {0};
+        if (!loadMlModelFromJson(body.c_str(), body.length(), tmp, errMsg, sizeof(errMsg))) {
+            free(tmp);
+            JsonDocument errDoc;
+            errDoc["error"] = errMsg;
+            String out;
+            serializeJson(errDoc, out);
+            webServer.send(400, "application/json", out);
+            return;
+        }
+
+        if (xSemaphoreTake(g_modelMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+            memcpy(g_mlModel, tmp, sizeof(MlModel));
+            xSemaphoreGive(g_modelMutex);
+        }
+
+        if (g_littleFsReady) {
+            File f = LittleFS.open("/model.json", FILE_WRITE);
+            if (f) {
+                f.write((const uint8_t *)body.c_str(), body.length());
+                f.close();
+            }
+        }
+
+        JsonDocument resp;
+        resp["ok"] = true;
+        resp["version"] = tmp->version;
+        resp["trigger_band_mask"] = tmp->triggerBandMask;
+        JsonArray clsArr = resp["classes"].to<JsonArray>();
+        for (uint8_t c = 0; c < tmp->numClasses; c++) {
+            clsArr.add(tmp->classes[c]);
+        }
+        free(tmp);
+
+        String out;
+        serializeJson(resp, out);
+        webServer.send(200, "application/json", out);
+        Serial.printf("[ML] Deployed new model v%lu via HTTP.\n", (unsigned long)g_mlModel->version);
+    });
+
+    webServer.on("/api/model", HTTP_DELETE, []() {
+        if (xSemaphoreTake(g_modelMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+            if (g_mlModel) {
+                memset(g_mlModel, 0, sizeof(MlModel));
+            }
+            xSemaphoreGive(g_modelMutex);
+        }
+        if (g_littleFsReady && LittleFS.exists("/model.json")) {
+            LittleFS.remove("/model.json");
+        }
+        webServer.send(200, "application/json", "{\"ok\":true,\"model_loaded\":false}");
+    });
+
+    webServer.on("/ota", HTTP_GET, []() {
+        String html = "<!DOCTYPE html><html lang=\"ja\"><head><meta charset=\"UTF-8\">";
+        html += "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0\">";
+        html += "<title>OTA Firmware Update</title>";
+        html += "<style>body{font-family:sans-serif;background:#0f172a;color:#f8fafc;padding:24px;}";
+        html += ".box{max-width:480px;margin:40px auto;background:#1e293b;border:1px solid #334155;border-radius:10px;padding:24px;}";
+        html += "input[type=file]{margin:16px 0;width:100%;}button{background:#0284c7;color:#fff;border:none;padding:10px 18px;border-radius:6px;font-weight:bold;cursor:pointer;}</style>";
+        html += "</head><body><div class=\"box\"><h2>OTA Firmware Update</h2>";
+        html += "<p style=\"color:#94a3b8;font-size:0.9rem;margin-top:8px;\">PlatformIO の <code>.pio/build/atoms3r/firmware.bin</code> を選択してアップロードしてください。</p>";
+        html += "<form method=\"POST\" action=\"/api/ota\" enctype=\"multipart/form-data\">";
+        html += "<input type=\"file\" name=\"firmware\" accept=\".bin\" required>";
+        html += "<button type=\"submit\">Upload &amp; Reboot</button></form>";
+        html += "<p style=\"margin-top:16px;\"><a href=\"/\" style=\"color:#38bdf8;\">&larr; Back to Dashboard</a></p>";
+        html += "</div></body></html>";
+        webServer.send(200, "text/html", html);
+    });
+
+    webServer.on(
+        "/api/ota", HTTP_POST,
+        []() {
+            if (g_otaUpdateError || Update.hasError()) {
+                JsonDocument errDoc;
+                errDoc["ok"] = false;
+                errDoc["error"] = g_otaErrorMsg.length() ? g_otaErrorMsg : "OTA Update failed";
+                String out;
+                serializeJson(errDoc, out);
+                webServer.send(500, "application/json", out);
+            } else {
+                webServer.send(200, "application/json", "{\"ok\":true,\"rebooting\":true}");
+                delay(400);
+                ESP.restart();
+            }
+        },
+        []() {
+            HTTPUpload &upload = webServer.upload();
+            esp_task_wdt_reset();
+            if (upload.status == UPLOAD_FILE_START) {
+                g_otaUpdateError = false;
+                g_otaErrorMsg = "";
+                Serial.printf("[OTA] Start: %s\n", upload.filename.c_str());
+                if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
+                    g_otaUpdateError = true;
+                    g_otaErrorMsg = Update.errorString();
+                }
+            } else if (upload.status == UPLOAD_FILE_WRITE) {
+                if (!g_otaUpdateError) {
+                    if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+                        g_otaUpdateError = true;
+                        g_otaErrorMsg = Update.errorString();
+                    }
+                }
+            } else if (upload.status == UPLOAD_FILE_END) {
+                if (!g_otaUpdateError) {
+                    if (!Update.end(true)) {
+                        g_otaUpdateError = true;
+                        g_otaErrorMsg = Update.errorString();
+                    } else {
+                        Serial.printf("[OTA] Success: %u bytes\n", (unsigned)upload.totalSize);
+                    }
+                }
+            } else if (upload.status == UPLOAD_FILE_ABORTED) {
+                Update.abort();
+                g_otaUpdateError = true;
+                g_otaErrorMsg = "Upload aborted";
+            }
+        }
+    );
 
     webServer.begin();
     Serial.println("[Web] HTTP Server started on port 80.");
@@ -885,13 +1644,14 @@ void setupWebServer() {
 void setup() {
     Serial.begin(115200);
     delay(500);
-    Serial.println("=== Chime Detect System ===");
+    Serial.println("=== Chime & Sound Detect Edge-ML System ===");
 
-    // --- ボタン初期化 ---
+    g_bootId = esp_random();
+
     pinMode(PIN_BTN, INPUT_PULLUP);
-    g_lastBtnPressTime = millis(); // 起動直後は30秒表示する
+    g_lastBtnPressTime = millis();
 
-    // --- OLED接続確認と初期化 (Grove I2C) ---
+    // --- OLED接続確認と初期化 (Grove I2C Wire1: M5EchoBaseより先に必ず実施) ---
     Wire1.begin(PIN_GROVE_SDA, PIN_GROVE_SCL);
     Wire1.setTimeOut(50);
     Wire1.beginTransmission(0x3C);
@@ -913,28 +1673,52 @@ void setup() {
         Serial.println("[OLED] Module not detected. Display skipped.");
     }
 
-    // --- ミューテックス作成 ---
+    // --- PSRAMバッファ & ミューテックス初期化 ---
     g_bufferMutex = xSemaphoreCreateMutex();
     g_logMutex = xSemaphoreCreateMutex();
+    g_modelMutex = xSemaphoreCreateMutex();
+    g_configMutex = xSemaphoreCreateMutex();
 
-    // --- I2S / マイク初期化 ---
+    g_audioRing = (int16_t *)(psramFound() ? ps_malloc(AUDIO_RING_SAMPLES * sizeof(int16_t)) : malloc(AUDIO_RING_SAMPLES * sizeof(int16_t)));
+    g_eventSlots = (EventSlot *)(psramFound() ? ps_malloc(MAX_EVENT_SLOTS * sizeof(EventSlot)) : malloc(MAX_EVENT_SLOTS * sizeof(EventSlot)));
+    g_httpWavScratch = (int16_t *)(psramFound() ? ps_malloc(EVENT_WAV_SAMPLES * sizeof(int16_t)) : malloc(EVENT_WAV_SAMPLES * sizeof(int16_t)));
+    g_mlModel = (MlModel *)(psramFound() ? ps_malloc(sizeof(MlModel)) : malloc(sizeof(MlModel)));
+
+    if (!g_audioRing || !g_eventSlots || !g_httpWavScratch || !g_mlModel) {
+        Serial.println("[ERROR] PSRAM buffer allocation failed. Rebooting...");
+        delay(1000);
+        ESP.restart();
+    }
+    memset(g_audioRing, 0, AUDIO_RING_SAMPLES * sizeof(int16_t));
+    memset(g_eventSlots, 0, MAX_EVENT_SLOTS * sizeof(EventSlot));
+    memset(g_mlModel, 0, sizeof(MlModel));
+
+    // --- LittleFS 初期化 & 設定・モデル読込 ---
+    if (LittleFS.begin(true)) {
+        g_littleFsReady = true;
+        loadRuntimeConfigFromFs();
+        loadModelFromFs();
+    } else {
+        Serial.println("[FS] LittleFS mount failed.");
+    }
+
+    // --- I2S / マイク初期化 (Wire) ---
     Wire.begin(PIN_CODEC_SDA, PIN_CODEC_SCL);
-    bool i2s_ok = echobase.init(SAMPLE_RATE, PIN_CODEC_SDA, PIN_CODEC_SCL, PIN_I2S_DIN,
+    bool i2s_ok = echobase.init(AUDIO_SAMPLE_RATE, PIN_CODEC_SDA, PIN_CODEC_SCL, PIN_I2S_DIN,
                                 PIN_I2S_WS, PIN_I2S_DOUT, PIN_I2S_BCLK, Wire);
     if (!i2s_ok) {
         Serial.println("[I2S] Init Failed.");
     } else {
-        // 大音量によるクリッピングを防ぐためゲインを12dBに変更 (従来は24dB)
         echobase.setMicGain(ES8311_MIC_GAIN_12DB);
     }
     pinMode(PIN_AMP_EN, OUTPUT);
-    digitalWrite(PIN_AMP_EN, LOW); 
+    digitalWrite(PIN_AMP_EN, LOW);
     echobase.setMute(false);
 
     // --- Wi-Fi接続 ---
     WiFi.mode(WIFI_STA);
     WiFi.begin(WIFI_SSID, WIFI_PASS);
-    
+
     int retryCount = 0;
     while (WiFi.status() != WL_CONNECTED && retryCount < 20) {
         delay(500);
@@ -945,9 +1729,12 @@ void setup() {
         Serial.println("\n[WiFi] Connected.");
         g_ipAddress = WiFi.localIP().toString();
 
-        // --- NTP時刻同期設定 (JST UTC+9) ---
+        if (MDNS.begin(DEVICE_ID)) {
+            MDNS.addService("http", "tcp", 80);
+        }
+
         configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET_SEC, NTP_SERVER_PRIMARY, NTP_SERVER_SECONDARY);
-        Serial.printf("[NTP] Time synchronization configured (Primary: %s, Secondary: %s)\n", NTP_SERVER_PRIMARY, NTP_SERVER_SECONDARY);
+        Serial.printf("[NTP] Time synchronization configured\n");
 
         setupWebServer();
     } else {
@@ -955,11 +1742,12 @@ void setup() {
     }
 
     // --- MQTT初期設定 ---
+    mqttClient.setBufferSize(1024);
     mqttClient.setServer(MQTT_SERVER, MQTT_PORT);
 
     // --- Watchdog Timer 初期化 (10秒) ---
     esp_task_wdt_init(10, true);
-    esp_task_wdt_add(NULL); // loop() タスクを登録
+    esp_task_wdt_add(NULL);
 
     // --- タスク起動 ---
     xTaskCreatePinnedToCore(i2sRecordTask, "I2S_REC", 8192, NULL, 3, NULL, 1);
@@ -971,20 +1759,27 @@ void setup() {
     Serial.println("System Ready.");
 }
 
-// 待機ステータス（value: 0 / idle）のパブリッシュ
 void publishIdleState() {
-    String payload = "{\"event\":\"idle\",\"type\":\"none\",\"device_id\":\"" + String(DEVICE_ID) + "\",\"value\":0}";
+    JsonDocument doc;
+    doc["event"] = "idle";
+    doc["type"] = "none";
+    doc["device_id"] = DEVICE_ID;
+    doc["value"] = 0;
+    doc["ip"] = g_ipAddress;
+    doc["boot_id"] = g_bootId;
+
+    String payload;
+    serializeJson(doc, payload);
     if (mqttClient.publish(MQTT_TOPIC, payload.c_str())) {
-        Serial.println("[MQTT] State Published (Idle): " + payload);
+        Serial.println("[MQTT] State Published (Idle)");
     } else {
         Serial.println("[MQTT] State Publish Failed!");
     }
 }
 
-// 非ブロッキングのMQTT再接続処理
 void reconnectMQTT() {
     if (WiFi.status() != WL_CONNECTED) return;
-    
+
     static unsigned long lastReconnectAttempt = 0;
     if (!mqttClient.connected()) {
         if (g_offlineStartTime == 0) {
@@ -997,12 +1792,9 @@ void reconnectMQTT() {
         if (millis() - lastReconnectAttempt > 5000) {
             lastReconnectAttempt = millis();
             Serial.print("[MQTT] Attempting connection...");
-            // LWT設定: QoS 0, Retain true, Payload "offline"
             if (mqttClient.connect(DEVICE_ID, MQTT_TOPIC_STATUS, 0, true, "offline")) {
                 Serial.println("connected");
-                // 接続成功時に Birth Message (online) を Retain true で送信
                 mqttClient.publish(MQTT_TOPIC_STATUS, "online", true);
-                // 初期待機ステータスを送信し、次回定期送信タイマーを更新
                 publishIdleState();
                 g_lastStatePublishTime = millis();
             } else {
@@ -1015,60 +1807,86 @@ void reconnectMQTT() {
 
 void loop() {
     if (WiFi.status() == WL_CONNECTED) {
-        // WebServer クライアントリクエスト処理
         webServer.handleClient();
 
         if (!mqttClient.connected()) {
             reconnectMQTT();
         } else {
-            g_offlineStartTime = 0; // 正常時はリセット
+            g_offlineStartTime = 0;
             mqttClient.loop();
-            
-            // 検知イベントがあればパブリッシュ
+
             if (g_pendingPublish) {
                 g_pendingPublish = false;
-                String payload = "{\"event\":\"chime_detected\",\"type\":\"" + g_publishType + "\",\"device_id\":\"" + String(DEVICE_ID) + "\",\"value\":1}";
-                
+                JsonDocument doc;
+                doc["event"] = "chime_detected";
+                doc["type"] = g_publishType;
+                doc["device_id"] = DEVICE_ID;
+                doc["value"] = 1;
+                doc["confidence"] = roundf(g_publishConfidence * 1000.0f) / 1000.0f;
+                doc["event_id"] = g_publishEventId;
+                doc["boot_id"] = g_bootId;
+                doc["ip"] = g_ipAddress;
+
+                String payload;
+                serializeJson(doc, payload);
                 if (mqttClient.publish(MQTT_TOPIC, payload.c_str())) {
-                    Serial.println("[MQTT] Message Published: " + payload);
+                    Serial.println("[MQTT] Detection Published: " + payload);
                 } else {
-                    Serial.println("[MQTT] Message Publish Failed!");
+                    Serial.println("[MQTT] Detection Publish Failed!");
                 }
-                // チャイム検知直後は定期上書きが重ならないようタイマーをリセット
                 g_lastStatePublishTime = millis();
             }
 
-            // 検知ステータス (待機状態) の定期上書き送信 (5分=300000ms毎)
+            if (g_pendingCandidatePublish) {
+                g_pendingCandidatePublish = false;
+                JsonDocument doc;
+                doc["event"] = "candidate";
+                doc["type"] = g_candidateType;
+                doc["device_id"] = DEVICE_ID;
+                doc["value"] = 0;
+                doc["confidence"] = roundf(g_candidateConfidence * 1000.0f) / 1000.0f;
+                doc["event_id"] = g_candidateEventId;
+                doc["boot_id"] = g_bootId;
+                doc["ip"] = g_ipAddress;
+
+                String payload;
+                serializeJson(doc, payload);
+                String candTopic = String(MQTT_TOPIC) + "/candidate";
+                mqttClient.publish(candTopic.c_str(), payload.c_str());
+            }
+
             if (millis() - g_lastStatePublishTime > 300000) {
                 g_lastStatePublishTime = millis();
                 publishIdleState();
             }
 
-            // テレメトリー (ハートビート) の定期送信 (5分=300000ms毎)
             static unsigned long lastTelemetryTime = 0;
             if (millis() - lastTelemetryTime > 300000) {
                 lastTelemetryTime = millis();
-                unsigned long uptimeSec = millis() / 1000;
-                long rssi = WiFi.RSSI();
-                uint32_t freeHeap = ESP.getFreeHeap();
+                JsonDocument doc;
+                doc["uptime"] = (uint32_t)(millis() / 1000);
+                doc["rssi"] = WiFi.RSSI();
+                doc["free_heap"] = ESP.getFreeHeap();
+                doc["free_psram"] = ESP.getFreePsram();
+                doc["ip"] = g_ipAddress;
+                doc["boot_id"] = g_bootId;
+                doc["model_version"] = (g_mlModel && g_mlModel->loaded) ? g_mlModel->version : 0;
 
-                String telemetryPayload = "{\"uptime\":" + String(uptimeSec) + ",\"rssi\":" + String(rssi) + ",\"free_heap\":" + String(freeHeap) + "}";
+                String telemetryPayload;
+                serializeJson(doc, telemetryPayload);
                 if (mqttClient.publish(MQTT_TOPIC_TELEMETRY, telemetryPayload.c_str())) {
-                    Serial.println("[MQTT] Telemetry Published: " + telemetryPayload);
-                } else {
-                    Serial.println("[MQTT] Telemetry Publish Failed!");
+                    Serial.println("[MQTT] Telemetry Published");
                 }
             }
         }
     } else {
-        // Wi-Fi 切断時
         if (g_offlineStartTime == 0) {
             g_offlineStartTime = millis();
         } else if (millis() - g_offlineStartTime > OFFLINE_TIMEOUT) {
             Serial.println("[ERROR] WiFi Offline timeout. Rebooting...");
             ESP.restart();
         }
-        
+
         static unsigned long lastWifiAttempt = 0;
         if (millis() - lastWifiAttempt > 5000) {
             lastWifiAttempt = millis();
@@ -1078,7 +1896,6 @@ void loop() {
         }
     }
 
-    // ボタンが押されたらOLED表示を30秒延長 (AtomS3のボタンはLOWアクティブ)
     if (digitalRead(PIN_BTN) == LOW) {
         g_lastBtnPressTime = millis();
     }
