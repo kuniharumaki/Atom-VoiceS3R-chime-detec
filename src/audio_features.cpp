@@ -105,19 +105,35 @@ void computeFrameSpec(
     out.dongNoiseAvg = (float)(dongNoiseSum / 8.0);
 }
 
-void extractEventFeatures(const FrameSpec *frames, float *outFeatures) {
+void extractEventFeaturesPartial(const FrameSpec *frames, size_t numFrames, float *outFeatures) {
     memset(outFeatures, 0, sizeof(float) * FEATURE_DIM);
+    if (!frames || numFrames == 0) {
+        return;
+    }
+    if (numFrames > POST_TRIGGER_FRAMES) {
+        numFrames = POST_TRIGGER_FRAMES;
+    }
 
     // 1. 4 time blocks x 16 bands = 64 features
     float blockAvg[4][NUM_SPEC_BANDS];
+    memset(blockAvg, 0, sizeof(blockAvg));
     float blockMax = 0.0f;
     for (size_t blk = 0; blk < 4; blk++) {
+        size_t start = blk * 8;
+        if (numFrames <= start) {
+            continue;
+        }
+        size_t end = start + 8;
+        if (end > numFrames) {
+            end = numFrames;
+        }
+        size_t count = end - start;
         for (size_t b = 0; b < NUM_SPEC_BANDS; b++) {
             float sum = 0.0f;
-            for (size_t j = 0; j < 8; j++) {
-                sum += frames[blk * 8 + j].bandMag[b];
+            for (size_t t = start; t < end; t++) {
+                sum += frames[t].bandMag[b];
             }
-            float avg = sum / 8.0f;
+            float avg = sum / (float)count;
             blockAvg[blk][b] = avg;
             if (avg > blockMax) {
                 blockMax = avg;
@@ -132,7 +148,7 @@ void extractEventFeatures(const FrameSpec *frames, float *outFeatures) {
 
     // 2. 16 per-band modulation / trill scores (features[64..79])
     float sTotal = 1.0f;
-    for (size_t t = 0; t < POST_TRIGGER_FRAMES; t++) {
+    for (size_t t = 0; t < numFrames; t++) {
         float frameMaxBand = 0.0f;
         for (size_t b = 0; b < NUM_SPEC_BANDS; b++) {
             if (frames[t].bandMag[b] > frameMaxBand) {
@@ -145,7 +161,7 @@ void extractEventFeatures(const FrameSpec *frames, float *outFeatures) {
     for (size_t b = 0; b < NUM_SPEC_BANDS; b++) {
         float sb = 0.0f;
         float delta = 0.0f;
-        for (size_t t = 0; t < POST_TRIGGER_FRAMES; t++) {
+        for (size_t t = 0; t < numFrames; t++) {
             sb += frames[t].bandMag[b];
             if (t > 0) {
                 delta += fabsf(frames[t].bandMag[b] - frames[t - 1].bandMag[b]);
@@ -162,7 +178,7 @@ void extractEventFeatures(const FrameSpec *frames, float *outFeatures) {
     float highSum = 0.0f;
     int activeFrames = 0;
 
-    for (size_t t = 0; t < POST_TRIGGER_FRAMES; t++) {
+    for (size_t t = 0; t < numFrames; t++) {
         const FrameSpec &f = frames[t];
         if (f.maxAmp > maxAmpAll) {
             maxAmpAll = f.maxAmp;
@@ -197,47 +213,59 @@ void extractEventFeatures(const FrameSpec *frames, float *outFeatures) {
     if (highRatio > 5.0f) highRatio = 5.0f;
     outFeatures[83] = highRatio;
 
-    outFeatures[84] = (float)activeFrames / 32.0f;
+    outFeatures[84] = (float)activeFrames / (float)numFrames;
 
+    size_t nDing1 = (numFrames < 16) ? numFrames : 16;
     int ding1Count = 0;
-    for (size_t t = 0; t < 16; t++) {
+    for (size_t t = 0; t < nDing1; t++) {
         float e5 = frames[t].bandMag[5];
         float e3 = frames[t].bandMag[3];
         if (e5 > 10000.0f && e5 > 1.3f * e3) {
             ding1Count++;
         }
     }
-    outFeatures[85] = (float)ding1Count / 16.0f;
+    outFeatures[85] = (float)ding1Count / (float)nDing1;
 
-    int dong1Count = 0;
-    for (size_t t = 3; t <= 22; t++) {
-        float e3 = frames[t].bandMag[3];
-        float e5 = frames[t].bandMag[5];
-        if (e3 > 10000.0f && e3 > 1.3f * e5) {
-            dong1Count++;
+    size_t nDong1 = (numFrames < 23) ? numFrames : 23;
+    if (nDong1 > 3) {
+        int dong1Count = 0;
+        for (size_t t = 3; t < nDong1; t++) {
+            float e3 = frames[t].bandMag[3];
+            float e5 = frames[t].bandMag[5];
+            if (e3 > 10000.0f && e3 > 1.3f * e5) {
+                dong1Count++;
+            }
         }
+        outFeatures[86] = (float)dong1Count / (float)(nDong1 - 3);
+    } else {
+        outFeatures[86] = 0.0f;
     }
-    outFeatures[86] = (float)dong1Count / 20.0f;
 
+    size_t nEarly = (numFrames < 16) ? numFrames : 16;
     int dongEarlyCount = 0;
-    for (size_t t = 2; t <= 15; t++) {
+    for (size_t t = 2; t < nEarly; t++) {
         float e3 = frames[t].bandMag[3];
         float e5 = frames[t].bandMag[5];
         if (e3 > 10000.0f && e3 > 1.3f * e5) {
             dongEarlyCount++;
         }
     }
-    if (dongEarlyCount >= 2) {
+    if (dongEarlyCount >= 2 && numFrames > 10) {
+        size_t nDing2 = (numFrames < 28) ? numFrames : 28;
         int ding2Count = 0;
-        for (size_t t = 10; t <= 27; t++) {
+        for (size_t t = 10; t < nDing2; t++) {
             float e5 = frames[t].bandMag[5];
             float e3 = frames[t].bandMag[3];
             if (e5 > 10000.0f && e5 > 1.2f * e3) {
                 ding2Count++;
             }
         }
-        outFeatures[87] = (float)ding2Count / 18.0f;
+        outFeatures[87] = (float)ding2Count / (float)(nDing2 - 10);
     } else {
         outFeatures[87] = 0.0f;
     }
+}
+
+void extractEventFeatures(const FrameSpec *frames, float *outFeatures) {
+    extractEventFeaturesPartial(frames, POST_TRIGGER_FRAMES, outFeatures);
 }

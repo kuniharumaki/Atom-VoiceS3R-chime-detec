@@ -160,3 +160,73 @@ def test_fastapi_endpoints_flow(tmp_path):
         data = r_train.json()
         assert data["version"] >= 1
         assert data["metrics"]["positive_recall"] == 1.0
+
+
+def test_early_horizon_detection_and_tight_mask(tmp_path):
+    events = []
+    for i, (fname, lbl) in enumerate([
+        ("chime_sample-玄関_20260822.wav", "Genkan"),
+        ("chime_sample1.wav", "Genkan"),
+        ("chime_sample-エントランス_20260822.wav", "Entrance"),
+        ("chime_sample2.wav", "Entrance"),
+    ]):
+        raw = (CHIME_DATA_DIR / fname).read_bytes()
+        feat, cwav = features.extract_features_from_wav_bytes(raw)
+        wname = f"chime_{i}.wav"
+        (tmp_path / wname).write_bytes(cwav)
+        events.append({"label": lbl, "features": feat, "audio_filename": wname})
+
+    for j in range(3):
+        nwav = _synth_impulse_noise()
+        nf, _ = features.extract_features_from_wav_bytes(nwav)
+        nwname = f"noise_{j}.wav"
+        (tmp_path / nwname).write_bytes(nwav)
+        events.append({"label": "Noise", "features": nf, "audio_filename": nwname})
+
+    # 1. Chime-only model must have tight trigger_band_mask == (1 << 5)
+    chime_model, chime_metrics = trainer.train_model_from_events(
+        events, ["Noise", "Genkan", "Entrance"], audio_dir=tmp_path
+    )
+    assert chime_metrics["positive_recall"] == 1.0
+    assert chime_model["trigger_band_mask"] == (1 << 5)
+
+    # Verify early Entrance (16 frames ~ 1.0s) and early Genkan (22 frames ~ 1.4s)
+    ent_frames = features.extract_post_frames_from_wav_bytes((tmp_path / "chime_2.wav").read_bytes())
+    ent_f16 = features.extract_event_features_partial(ent_frames, 16)
+    res_ent_early = trainer.evaluate_model_json(chime_model, ent_f16, num_frames=16, early_chime_hint="Entrance")
+    assert res_ent_early["accepted"] is True
+    assert res_ent_early["predicted_class"] == "Entrance"
+
+    gen_frames = features.extract_post_frames_from_wav_bytes((tmp_path / "chime_0.wav").read_bytes())
+    gen_f22 = features.extract_event_features_partial(gen_frames, 22)
+    res_gen_early = trainer.evaluate_model_json(chime_model, gen_f22, num_frames=22, early_chime_hint="Genkan")
+    assert res_gen_early["accepted"] is True
+    assert res_gen_early["predicted_class"] == "Genkan"
+
+    # Verify unseen impulse noise is rejected at 16, 22, and 32 frames
+    noise_frames = features.extract_post_frames_from_wav_bytes(_synth_impulse_noise())
+    for n_h in (16, 22, 32):
+        nf_h = features.extract_event_features_partial(noise_frames, n_h)
+        res_n = trainer.evaluate_model_json(chime_model, nf_h, num_frames=n_h)
+        assert res_n["accepted"] is False
+        assert res_n["predicted_class"] == "Noise"
+
+    # 2. Adding Phone class (1800Hz warble) adds band 11 and triggers early at 16 frames
+    for k, amp in enumerate((18000.0, 22000.0)):
+        pwav = _synth_wav(1800.0, amp=amp, warble_hz=14.0)
+        pf, _ = features.extract_features_from_wav_bytes(pwav)
+        pwname = f"phone_{k}.wav"
+        (tmp_path / pwname).write_bytes(pwav)
+        events.append({"label": "Phone", "features": pf, "audio_filename": pwname})
+
+    multi_model, multi_metrics = trainer.train_model_from_events(
+        events, ["Noise", "Genkan", "Entrance", "Phone"], audio_dir=tmp_path
+    )
+    assert multi_metrics["positive_recall"] == 1.0
+    assert multi_model["trigger_band_mask"] == ((1 << 5) | (1 << 11))
+
+    phone_frames = features.extract_post_frames_from_wav_bytes(_synth_wav(1810.0, amp=19500.0, warble_hz=14.0))
+    phone_f16 = features.extract_event_features_partial(phone_frames, 16)
+    res_phone_early = trainer.evaluate_model_json(multi_model, phone_f16, num_frames=16)
+    assert res_phone_early["accepted"] is True
+    assert res_phone_early["predicted_class"] == "Phone"

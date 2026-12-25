@@ -115,8 +115,11 @@ class DeviceCollector:
                 self._update_discovered_ip(ip)
 
             event_name = payload.get("event", "")
-            if event_name in ("chime_detected", "candidate") and self._loop and not self._loop.is_closed():
-                asyncio.run_coroutine_threadsafe(self.sync_from_device(), self._loop)
+            if self._loop and not self._loop.is_closed():
+                if event_name in ("candidate", "event_ready"):
+                    asyncio.run_coroutine_threadsafe(self.sync_from_device(), self._loop)
+                elif event_name == "chime_detected":
+                    asyncio.run_coroutine_threadsafe(self._delayed_sync(), self._loop)
 
         client.on_connect = on_connect
         client.on_disconnect = on_disconnect
@@ -137,6 +140,10 @@ class DeviceCollector:
                 logger.info("Auto-discovered Atom VoiceS3R IP via MQTT: %s", ip)
         finally:
             conn.close()
+
+    async def _delayed_sync(self) -> None:
+        await asyncio.sleep(1.6)
+        await self.sync_from_device()
 
     async def _poll_loop(self) -> None:
         while not self._stop_event.is_set():

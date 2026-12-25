@@ -55,6 +55,14 @@ void computeFrameSpec(
 );
 
 /**
+ * @brief Extract the 88-dimensional feature vector from up to 32 post-onset FrameSpec frames.
+ * @param frames Array of at least numFrames FrameSpec frames.
+ * @param numFrames Number of valid frames (1..POST_TRIGGER_FRAMES).
+ * @param outFeatures Output float array of length FEATURE_DIM (88).
+ */
+void extractEventFeaturesPartial(const FrameSpec *frames, size_t numFrames, float *outFeatures);
+
+/**
  * @brief Extract the 88-dimensional feature vector from 32 post-onset FrameSpec frames.
  * @param frames Array of POST_TRIGGER_FRAMES (32) frames.
  * @param outFeatures Output float array of length FEATURE_DIM (88).

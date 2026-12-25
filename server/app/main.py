@@ -361,7 +361,7 @@ async def api_train(body: TrainRequest):
         all_classes = [c["name"] for c in db.list_classes(conn)]
         events, _ = db.list_events(conn, label_filter="labeled", limit=2000, offset=0)
         try:
-            model_dict, metrics = trainer.train_model_from_events(events, all_classes)
+            model_dict, metrics = trainer.train_model_from_events(events, all_classes, audio_dir=config.AUDIO_DIR)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 

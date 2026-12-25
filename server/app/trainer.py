@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.model_selection import LeaveOneOut, StratifiedKFold
 
-from .features import BAND_LABELS, FEATURE_DIM, NUM_SPEC_BANDS
+from .features import (
+    BAND_LABELS,
+    FEATURE_DIM,
+    NUM_SPEC_BANDS,
+    extract_event_features_partial,
+    extract_post_frames_from_wav_bytes,
+)
 
 MAX_TREES = 30
 MAX_DEPTH = 5
@@ -15,7 +22,12 @@ MAX_NODES_PER_TREE = 64
 PROTOTYPE_DIM = 64
 
 
-def evaluate_model_json(model_dict: dict[str, Any], features: list[float] | np.ndarray) -> dict[str, Any]:
+def evaluate_model_json(
+    model_dict: dict[str, Any],
+    features: list[float] | np.ndarray,
+    num_frames: int = 32,
+    early_chime_hint: str | None = None,
+) -> dict[str, Any]:
     """Python verifier matching C++ evaluateMlModel() bit-for-bit."""
     f = np.asarray(features, dtype=np.float64)
     classes: list[str] = model_dict["classes"]
@@ -23,13 +35,17 @@ def evaluate_model_json(model_dict: dict[str, Any], features: list[float] | np.n
     if num_classes < 2:
         return {"accepted": False, "predicted_class": "Noise", "confidence": 0.0, "prototype_sim": 0.0}
 
-    norm = float(np.sqrt(np.sum(f[:PROTOTYPE_DIM] ** 2))) + 1e-8
-    f_norm = f[:PROTOTYPE_DIM] / norm
+    valid_blocks = 4 if num_frames >= 28 else (3 if num_frames >= 20 else (2 if num_frames >= 12 else 1))
+    valid_dims = valid_blocks * NUM_SPEC_BANDS
+
+    norm = float(np.sqrt(np.sum(f[:valid_dims] ** 2))) + 1e-8
+    f_norm = f[:valid_dims] / norm
 
     sim = np.zeros(num_classes, dtype=np.float64)
     for c in range(1, num_classes):
-        proto = np.asarray(model_dict["prototypes"][c], dtype=np.float64)
-        sim[c] = max(0.0, float(np.dot(f_norm, proto)))
+        proto = np.asarray(model_dict["prototypes"][c][:valid_dims], dtype=np.float64)
+        p_norm = float(np.sqrt(np.sum(proto ** 2))) + 1e-8
+        sim[c] = max(0.0, float(np.dot(f_norm, proto / p_norm)))
 
     trees = model_dict.get("trees", [])
     tree_prob = np.zeros(num_classes, dtype=np.float64)
@@ -54,6 +70,12 @@ def evaluate_model_json(model_dict: dict[str, Any], features: list[float] | np.n
         tree_prob /= float(len(trees))
     else:
         alpha = 0.0
+
+    if num_frames < 20 and early_chime_hint == "Entrance":
+        if "Entrance" in classes and "Genkan" in classes:
+            idx_ent = classes.index("Entrance")
+            idx_gen = classes.index("Genkan")
+            tree_prob[idx_ent] = min(1.0, tree_prob[idx_ent] + tree_prob[idx_gen])
 
     scores = np.zeros(num_classes, dtype=np.float64)
     for c in range(1, num_classes):
@@ -121,7 +143,6 @@ def _generate_synthetic_negatives(n: int = 12, seed: int = 42) -> np.ndarray:
     negs = np.zeros((n, FEATURE_DIM), dtype=np.float64)
     for i in range(n):
         if i % 3 == 0:
-            # Broadband white/pink-ish noise (speech / appliance)
             spec = rng.uniform(0.35, 0.95, size=(4, NUM_SPEC_BANDS))
             spec[:, :4] *= rng.uniform(1.0, 1.5)
             spec = spec / (np.max(spec) + 1e-6)
@@ -133,7 +154,6 @@ def _generate_synthetic_negatives(n: int = 12, seed: int = 42) -> np.ndarray:
             negs[i, 83] = rng.uniform(0.3, 1.8)
             negs[i, 84] = rng.uniform(0.25, 0.95)
         elif i % 3 == 1:
-            # Short impulsive clack/bang (high block 0, zero elsewhere)
             spec = np.zeros((4, NUM_SPEC_BANDS), dtype=np.float64)
             spec[0, :] = rng.uniform(0.4, 1.0, size=NUM_SPEC_BANDS)
             spec[1:, :] = rng.uniform(0.0, 0.08, size=(3, NUM_SPEC_BANDS))
@@ -145,7 +165,6 @@ def _generate_synthetic_negatives(n: int = 12, seed: int = 42) -> np.ndarray:
             negs[i, 83] = rng.uniform(0.4, 2.0)
             negs[i, 84] = rng.uniform(0.03, 0.12)
         else:
-            # Low-frequency hum / TV rumble
             spec = np.zeros((4, NUM_SPEC_BANDS), dtype=np.float64)
             spec[:, 0:3] = rng.uniform(0.5, 1.0, size=(4, 3))
             spec[:, 3:] = rng.uniform(0.05, 0.25, size=(4, 13))
@@ -173,20 +192,21 @@ def _compute_prototypes(X: np.ndarray, y: np.ndarray, num_classes: int) -> np.nd
     return protos
 
 
-def _compute_trigger_mask(X_pos: np.ndarray) -> int:
-    mask = 1 << 5  # Always keep Ding 652Hz band active as safety baseline
-    if len(X_pos) == 0:
-        return mask
-    # Look at all 4 blocks (especially block 0..1 onset energy)
-    for x in X_pos:
-        b0 = x[0:16]
-        b1 = x[16:32]
-        peak_val = max(float(np.max(b0)), float(np.max(b1)))
-        if peak_val <= 0.0:
+def _compute_trigger_mask(X_real: np.ndarray, y_real: np.ndarray, classes: list[str]) -> int:
+    mask = (1 << 5) if ("Genkan" in classes or "Entrance" in classes) else 0
+    for c in range(1, len(classes)):
+        if classes[c] in ("Genkan", "Entrance"):
             continue
-        for b in range(NUM_SPEC_BANDS):
-            if b0[b] >= 0.45 * peak_val or b1[b] >= 0.55 * peak_val:
-                mask |= 1 << b
+        for x in X_real[y_real == c]:
+            b0 = x[0:16]
+            b0_max = float(np.max(b0))
+            if b0_max <= 0.0:
+                continue
+            for b in range(NUM_SPEC_BANDS):
+                if b0[b] >= 0.70 * b0_max:
+                    mask |= 1 << b
+    if mask == 0:
+        mask = 1 << 5
     return int(mask & 0xFFFF)
 
 
@@ -194,21 +214,27 @@ def _fit_bundle(
     X_real: np.ndarray,
     y_real: np.ndarray,
     classes: list[str],
+    horizon_samples: list[tuple[np.ndarray, int, int, str | None]] | None = None,
     version: int = 1,
     random_state: int = 42,
 ) -> dict[str, Any]:
     num_classes = len(classes)
     real_noise_count = int(np.sum(y_real == 0))
 
+    if horizon_samples is None:
+        horizon_samples = [(X_real[i], int(y_real[i]), 32, None) for i in range(len(X_real))]
+
+    X_rf = np.array([h[0] for h in horizon_samples], dtype=np.float64)
+    y_rf = np.array([h[1] for h in horizon_samples], dtype=int)
+
     if real_noise_count < 4:
         synth = _generate_synthetic_negatives(12, seed=random_state)
-        X_train = np.vstack([X_real, synth])
-        y_train = np.concatenate([y_real, np.zeros(len(synth), dtype=int)])
+        X_train = np.vstack([X_rf, synth])
+        y_train = np.concatenate([y_rf, np.zeros(len(synth), dtype=int)])
     else:
-        X_train = X_real
-        y_train = y_real
+        X_train = X_rf
+        y_train = y_rf
 
-    # Total positive samples across all positive classes
     pos_counts = {c: int(np.sum(y_real == c)) for c in range(1, num_classes)}
     min_pos_count = min(pos_counts.values()) if pos_counts else 0
 
@@ -233,7 +259,6 @@ def _fit_bundle(
     sk_classes = [int(c) for c in clf.classes_]
     trees = [_export_tree(est, sk_classes, num_classes) for est in clf.estimators_]
 
-    # Compute raw scores on training set to calibrate open-set guards & thresholds
     model_dict: dict[str, Any] = {
         "version": version,
         "trained_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
@@ -241,40 +266,58 @@ def _fit_bundle(
         "class_thresholds": [0.0] + [0.45] * (num_classes - 1),
         "class_min_sim": [0.0] + [0.55] * (num_classes - 1),
         "alpha": round(float(alpha), 3),
-        "trigger_band_mask": _compute_trigger_mask(X_real[y_real > 0]),
+        "trigger_band_mask": _compute_trigger_mask(X_real, y_real, classes),
         "prototypes": [[round(float(v), 5) for v in row] for row in protos],
         "trees": trees,
     }
 
-    # Calibrate per-class threshold and min_sim so all real positives pass with margin
-    norm_train = np.linalg.norm(X_train[:, :PROTOTYPE_DIM], axis=1, keepdims=True) + 1e-8
-    X_norm = X_train[:, :PROTOTYPE_DIM] / norm_train
-    probs_raw = clf.predict_proba(X_train)
-    probs_full = np.zeros((len(X_train), num_classes), dtype=np.float64)
+    # Precompute probabilities & partial similarities across all training horizons + synthetic negatives
+    eval_items: list[tuple[np.ndarray, int, int, str | None]] = list(horizon_samples)
+    if real_noise_count < 4:
+        for row in synth:
+            eval_items.append((row, 0, 32, None))
+
+    X_eval = np.array([e[0] for e in eval_items], dtype=np.float64)
+    probs_raw = clf.predict_proba(X_eval)
+    probs_full = np.zeros((len(eval_items), num_classes), dtype=np.float64)
     for sk_i, tc in enumerate(sk_classes):
         probs_full[:, tc] = probs_raw[:, sk_i]
 
+    idx_ent = classes.index("Entrance") if "Entrance" in classes else -1
+    idx_gen = classes.index("Genkan") if "Genkan" in classes else -1
+
+    def _item_sim_and_score(idx: int, c: int) -> tuple[float, float]:
+        feat_vec, _, n_frames, hint = eval_items[idx]
+        valid_blocks = 4 if n_frames >= 28 else (3 if n_frames >= 20 else (2 if n_frames >= 12 else 1))
+        valid_dims = valid_blocks * NUM_SPEC_BANDS
+        f_sub = feat_vec[:valid_dims]
+        p_sub = protos[c][:valid_dims]
+        f_n = float(np.linalg.norm(f_sub)) + 1e-8
+        p_n = float(np.linalg.norm(p_sub)) + 1e-8
+        sim_val = max(0.0, float(np.dot(f_sub / f_n, p_sub / p_n)))
+
+        tp = float(probs_full[idx, c])
+        if n_frames < 20 and hint == "Entrance" and c == idx_ent and idx_gen >= 1:
+            tp = min(1.0, tp + float(probs_full[idx, idx_gen]))
+        score_val = alpha * tp + (1.0 - alpha) * sim_val
+        return sim_val, score_val
+
     for c in range(1, num_classes):
-        pos_mask = y_real == c
-        if not np.any(pos_mask):
+        pos_indices = [i for i, it in enumerate(eval_items) if it[1] == c]
+        if not pos_indices:
             continue
-        pos_norm = X_real[pos_mask, :PROTOTYPE_DIM] / (
-            np.linalg.norm(X_real[pos_mask, :PROTOTYPE_DIM], axis=1, keepdims=True) + 1e-8
-        )
-        pos_sims = np.maximum(0.0, pos_norm @ protos[c])
-        min_pos_sim = float(np.min(pos_sims))
+        neg_indices = [i for i, it in enumerate(eval_items) if it[1] != c]
 
-        # Keep threshold safe against real & synthetic negatives while guaranteeing 100% recall on labeled positives
-        pos_idx_train = np.where(y_train == c)[0]
-        pos_scores = alpha * probs_full[pos_idx_train, c] + (1.0 - alpha) * pos_sims
-        min_pos_score = float(np.min(pos_scores))
+        pos_pairs = [_item_sim_and_score(i, c) for i in pos_indices]
+        min_pos_sim = min(p[0] for p in pos_pairs)
+        min_pos_score = min(p[1] for p in pos_pairs)
 
-        neg_mask = y_train != c
-        neg_sims = np.maximum(0.0, X_norm[neg_mask] @ protos[c])
-        neg_scores = alpha * probs_full[neg_mask, c] + (1.0 - alpha) * neg_sims
-        max_neg_score = float(np.max(neg_scores)) if np.any(neg_mask) else 0.3
+        if neg_indices:
+            neg_scores = [_item_sim_and_score(i, c)[1] for i in neg_indices]
+            max_neg_score = max(neg_scores)
+        else:
+            max_neg_score = 0.3
 
-        # Choose threshold safely below min_pos_score (and preferably above max_neg_score)
         if min_pos_score > max_neg_score + 0.04:
             cal_thresh = 0.45 * min_pos_score + 0.55 * max_neg_score
         else:
@@ -287,15 +330,18 @@ def _fit_bundle(
     return model_dict
 
 
-def train_model_from_events(labeled_events: list[dict[str, Any]], available_classes: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
+def train_model_from_events(
+    labeled_events: list[dict[str, Any]],
+    available_classes: list[str],
+    audio_dir: Path | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     """
-    Train multi-class RandomForest + Prototype Cosine Similarity model.
+    Train multi-class multi-horizon RandomForest + Prototype Cosine Similarity model.
     Returns (model_dict, metrics_dict).
     """
     if not labeled_events:
         raise ValueError("学習に使えるラベル済みイベントが0件です。先に正解・誤検知を振り分けてください。")
 
-    # Keep only classes that actually have >=1 labeled sample (plus Noise always at index 0)
     present_positives = [
         c for c in available_classes
         if c != "Noise" and any(ev["label"] == c for ev in labeled_events)
@@ -310,9 +356,29 @@ def train_model_from_events(labeled_events: list[dict[str, Any]], available_clas
     X_real = np.array([ev["features"] for ev in filtered], dtype=np.float64)
     y_real = np.array([class_to_idx[ev["label"]] for ev in filtered], dtype=int)
 
-    model_dict = _fit_bundle(X_real, y_real, classes, version=1)
+    # Build multi-horizon samples so early detection (~0.94s-1.35s) matches 2.05s accuracy
+    horizon_samples: list[tuple[np.ndarray, int, int, str | None]] = []
+    for i, ev in enumerate(filtered):
+        lbl = ev["label"]
+        c_idx = class_to_idx[lbl]
+        horizon_samples.append((X_real[i], c_idx, 32, None))
 
-    # Evaluate training recall & precision on real samples
+        wav_name = ev.get("audio_filename", "")
+        if audio_dir and wav_name:
+            wav_path = audio_dir / wav_name
+            if wav_path.exists():
+                try:
+                    frames_32 = extract_post_frames_from_wav_bytes(wav_path.read_bytes())
+                    f22 = np.array(extract_event_features_partial(frames_32, 22), dtype=np.float64)
+                    horizon_samples.append((f22, c_idx, 22, "Genkan" if lbl == "Genkan" else None))
+                    if lbl != "Genkan":
+                        f16 = np.array(extract_event_features_partial(frames_32, 16), dtype=np.float64)
+                        horizon_samples.append((f16, c_idx, 16, "Entrance" if lbl == "Entrance" else None))
+                except Exception:
+                    pass
+
+    model_dict = _fit_bundle(X_real, y_real, classes, horizon_samples=horizon_samples, version=1)
+
     preds_train = [evaluate_model_json(model_dict, row)["predicted_class"] for row in X_real]
     y_true_names = [classes[idx] for idx in y_real]
     train_acc = sum(1 for p, t in zip(preds_train, y_true_names) if p == t) / len(y_true_names)
@@ -330,7 +396,6 @@ def train_model_from_events(labeled_events: list[dict[str, Any]], available_clas
         else 1.0
     )
 
-    # Cross-validation when enough samples per class exist
     cv_acc = None
     min_class_count = min(int(np.sum(y_real == idx)) for idx in range(len(classes)) if np.sum(y_real == idx) > 0)
     if len(X_real) >= 8 and min_class_count >= 2:
@@ -352,7 +417,6 @@ def train_model_from_events(labeled_events: list[dict[str, Any]], available_clas
         except Exception:
             cv_acc = None
 
-    # Top feature importances from RF
     class_counts = {name: int(np.sum(y_real == i)) for i, name in enumerate(classes)}
     active_bands = [BAND_LABELS[b] for b in range(NUM_SPEC_BANDS) if model_dict["trigger_band_mask"] & (1 << b)]
 

@@ -154,7 +154,12 @@ bool loadMlModelFromJson(const char *jsonPtr, size_t jsonLen, MlModel *outModel,
     return true;
 }
 
-MlInferenceResult evaluateMlModel(const MlModel *model, const float *features) {
+MlInferenceResult evaluateMlModel(
+    const MlModel *model,
+    const float *features,
+    size_t numFrames,
+    const char *earlyChimeHint
+) {
     MlInferenceResult res;
     memset(&res, 0, sizeof(res));
     strncpy(res.predictedClass, "Noise", sizeof(res.predictedClass) - 1);
@@ -164,9 +169,12 @@ MlInferenceResult evaluateMlModel(const MlModel *model, const float *features) {
         return res;
     }
 
-    // 1. L2-normalize features[0..63] and compute cosine similarity with prototypes
+    // 1. L2-normalize active partial blocks of features[0..validDims-1] and prototypes
+    size_t validBlocks = (numFrames >= 28) ? 4 : (numFrames >= 20) ? 3 : (numFrames >= 12) ? 2 : 1;
+    size_t validDims = validBlocks * NUM_SPEC_BANDS;
+
     float normSq = 0.0f;
-    for (size_t d = 0; d < PROTOTYPE_DIM; d++) {
+    for (size_t d = 0; d < validDims; d++) {
         normSq += features[d] * features[d];
     }
     float norm = sqrtf(normSq) + 1e-8f;
@@ -174,9 +182,16 @@ MlInferenceResult evaluateMlModel(const MlModel *model, const float *features) {
     float sim[MAX_ML_CLASSES];
     memset(sim, 0, sizeof(sim));
     for (uint8_t c = 1; c < model->numClasses; c++) {
+        float pNormSq = 0.0f;
+        for (size_t d = 0; d < validDims; d++) {
+            float pv = model->prototypes[c][d];
+            pNormSq += pv * pv;
+        }
+        float pNorm = sqrtf(pNormSq) + 1e-8f;
+
         float dot = 0.0f;
-        for (size_t d = 0; d < PROTOTYPE_DIM; d++) {
-            dot += (features[d] / norm) * model->prototypes[c][d];
+        for (size_t d = 0; d < validDims; d++) {
+            dot += (features[d] / norm) * (model->prototypes[c][d] / pNorm);
         }
         sim[c] = (dot > 0.0f) ? dot : 0.0f;
     }
@@ -215,6 +230,20 @@ MlInferenceResult evaluateMlModel(const MlModel *model, const float *features) {
         }
     } else {
         effectiveAlpha = 0.0f;
+    }
+
+    // Pool Entrance + Genkan tree mass when Ding2 onset was already observed before Block-2 frames arrive
+    if (numFrames < 20 && earlyChimeHint != nullptr && strcmp(earlyChimeHint, "Entrance") == 0) {
+        int idxEnt = -1;
+        int idxGen = -1;
+        for (uint8_t c = 1; c < model->numClasses; c++) {
+            if (strcmp(model->classes[c], "Entrance") == 0) idxEnt = (int)c;
+            else if (strcmp(model->classes[c], "Genkan") == 0) idxGen = (int)c;
+        }
+        if (idxEnt >= 1 && idxGen >= 1) {
+            float pooled = treeProb[idxEnt] + treeProb[idxGen];
+            treeProb[idxEnt] = (pooled > 1.0f) ? 1.0f : pooled;
+        }
     }
 
     // 3. Combine tree probability + prototype similarity

@@ -87,20 +87,28 @@ def compute_frame_spec(samples_int16: np.ndarray) -> FrameSpec:
     return FrameSpec(max_amp=max_amp, band_mag=band_mag, low_mag=low_mag, high_mag=high_mag)
 
 
-def extract_event_features(frames: list[FrameSpec]) -> list[float]:
-    """Extract 88-dimensional feature vector from 32 post-onset FrameSpec frames."""
-    if len(frames) != POST_TRIGGER_FRAMES:
-        raise ValueError(f"Expected {POST_TRIGGER_FRAMES} frames, got {len(frames)}")
+def extract_event_features_partial(frames: list[FrameSpec], num_frames: int) -> list[float]:
+    """Extract 88-dimensional feature vector from up to 32 post-onset FrameSpec frames."""
+    if num_frames <= 0:
+        return [0.0] * FEATURE_DIM
+    n = min(num_frames, POST_TRIGGER_FRAMES, len(frames))
+    sub = frames[:n]
 
-    band_mat = np.stack([f.band_mag for f in frames], axis=0).astype(np.float64)  # (32, 16)
-    max_amps = np.array([f.max_amp for f in frames], dtype=np.float64)
-    low_mags = np.array([f.low_mag for f in frames], dtype=np.float64)
-    high_mags = np.array([f.high_mag for f in frames], dtype=np.float64)
+    band_mat = np.stack([f.band_mag for f in sub], axis=0).astype(np.float64)  # (n, 16)
+    max_amps = np.array([f.max_amp for f in sub], dtype=np.float64)
+    low_mags = np.array([f.low_mag for f in sub], dtype=np.float64)
+    high_mags = np.array([f.high_mag for f in sub], dtype=np.float64)
 
     features = np.zeros(FEATURE_DIM, dtype=np.float64)
 
     # 1. 4 time blocks x 16 bands = 64 features
-    block_avg = np.mean(band_mat.reshape(4, 8, NUM_SPEC_BANDS), axis=1)  # (4, 16)
+    block_avg = np.zeros((4, NUM_SPEC_BANDS), dtype=np.float64)
+    for blk in range(4):
+        start = blk * 8
+        if n <= start:
+            continue
+        end = min(n, start + 8)
+        block_avg[blk] = np.mean(band_mat[start:end], axis=0)
     block_max = float(np.max(block_avg))
     features[0:64] = (block_avg / (block_max + 1.0)).reshape(64)
 
@@ -108,7 +116,7 @@ def extract_event_features(frames: list[FrameSpec]) -> list[float]:
     s_total = float(np.sum(np.max(band_mat, axis=1)) + 1.0)
     for b in range(NUM_SPEC_BANDS):
         sb = float(np.sum(band_mat[:, b]))
-        delta = float(np.sum(np.abs(np.diff(band_mat[:, b]))))
+        delta = float(np.sum(np.abs(np.diff(band_mat[:, b])))) if n > 1 else 0.0
         features[64 + b] = delta / (sb + 0.05 * s_total + 1000.0)
 
     # 3. 8 global & structural features (features[80..87])
@@ -116,7 +124,7 @@ def extract_event_features(frames: list[FrameSpec]) -> list[float]:
     features[80] = float(np.log10(max_amp_all + 1.0) / 5.0)
 
     purity_vals = []
-    for t in range(POST_TRIGGER_FRAMES):
+    for t in range(n):
         if max_amps[t] >= 4000.0:
             max_b = float(np.max(band_mat[t]))
             sum_b = float(np.sum(band_mat[t]))
@@ -125,20 +133,35 @@ def extract_event_features(frames: list[FrameSpec]) -> list[float]:
 
     features[82] = min(5.0, float(np.sum(low_mags)) / s_total)
     features[83] = min(5.0, float(np.sum(high_mags)) / s_total)
-    features[84] = float(np.sum(max_amps >= 6000.0)) / 32.0
+    features[84] = float(np.sum(max_amps >= 6000.0)) / float(n)
 
     e5 = band_mat[:, 5]
     e3 = band_mat[:, 3]
-    features[85] = float(np.sum((e5[0:16] > 10000.0) & (e5[0:16] > 1.3 * e3[0:16]))) / 16.0
-    features[86] = float(np.sum((e3[3:23] > 10000.0) & (e3[3:23] > 1.3 * e5[3:23]))) / 20.0
+    n_ding1 = min(n, 16)
+    features[85] = float(np.sum((e5[0:n_ding1] > 10000.0) & (e5[0:n_ding1] > 1.3 * e3[0:n_ding1]))) / float(n_ding1)
 
-    dong_early = int(np.sum((e3[2:16] > 10000.0) & (e3[2:16] > 1.3 * e5[2:16])))
-    if dong_early >= 2:
-        features[87] = float(np.sum((e5[10:28] > 10000.0) & (e5[10:28] > 1.2 * e3[10:28]))) / 18.0
+    n_dong1 = min(n, 23)
+    if n_dong1 > 3:
+        features[86] = float(np.sum((e3[3:n_dong1] > 10000.0) & (e3[3:n_dong1] > 1.3 * e5[3:n_dong1]))) / float(n_dong1 - 3)
+    else:
+        features[86] = 0.0
+
+    n_early = min(n, 16)
+    dong_early = int(np.sum((e3[2:n_early] > 10000.0) & (e3[2:n_early] > 1.3 * e5[2:n_early]))) if n_early > 2 else 0
+    if dong_early >= 2 and n > 10:
+        n_ding2 = min(n, 28)
+        features[87] = float(np.sum((e5[10:n_ding2] > 10000.0) & (e5[10:n_ding2] > 1.2 * e3[10:n_ding2]))) / float(n_ding2 - 10)
     else:
         features[87] = 0.0
 
     return [round(float(v), 5) for v in features]
+
+
+def extract_event_features(frames: list[FrameSpec]) -> list[float]:
+    """Extract 88-dimensional feature vector from 32 post-onset FrameSpec frames."""
+    if len(frames) != POST_TRIGGER_FRAMES:
+        raise ValueError(f"Expected {POST_TRIGGER_FRAMES} frames, got {len(frames)}")
+    return extract_event_features_partial(frames, POST_TRIGGER_FRAMES)
 
 
 def decode_wav_to_16k_mono(wav_bytes: bytes) -> np.ndarray:
@@ -240,6 +263,18 @@ def extract_features_from_wav_bytes(wav_bytes: bytes) -> tuple[list[float], byte
         for t in range(POST_TRIGGER_FRAMES)
     ]
     return extract_event_features(frames), encode_16k_mono_wav(window)
+
+
+def extract_post_frames_from_wav_bytes(wav_bytes: bytes) -> list[FrameSpec]:
+    """Extract the 32 post-onset FrameSpec objects from a canonical or arbitrary WAV."""
+    pcm = decode_wav_to_16k_mono(wav_bytes)
+    if len(pcm) != EVENT_WAV_SAMPLES:
+        _, canonical_wav = extract_features_from_wav_bytes(wav_bytes)
+        pcm = decode_wav_to_16k_mono(canonical_wav)
+    return [
+        compute_frame_spec(pcm[(PRE_TRIGGER_FRAMES + t) * FFT_SAMPLES : (PRE_TRIGGER_FRAMES + t + 1) * FFT_SAMPLES])
+        for t in range(POST_TRIGGER_FRAMES)
+    ]
 
 
 def compute_spectrogram_preview(features: list[float]) -> dict:
