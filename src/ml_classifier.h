@@ -54,6 +54,11 @@ struct MlInferenceResult {
 bool loadMlModelFromJson(const char *jsonPtr, size_t jsonLen, MlModel *outModel, char *errMsg, size_t errLen);
 
 /**
- * @brief Run prototype similarity + decision tree ensemble inference.
+ * @brief Run prototype similarity + decision tree ensemble inference (supports partial frame horizons).
  */
-MlInferenceResult evaluateMlModel(const MlModel *model, const float *features);
+MlInferenceResult evaluateMlModel(
+    const MlModel *model,
+    const float *features,
+    size_t numFrames = POST_TRIGGER_FRAMES,
+    const char *earlyChimeHint = nullptr
+);

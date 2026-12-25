@@ -240,7 +240,7 @@ async def api_upload_event_wav(
             boot_id=0,
             device_event_id=0,
             source="upload",
-            datetime_str=db.utc_now_iso().replace("T", " ")[:19],
+            datetime_str=db.jst_now_iso().replace("T", " ")[:19],
             predicted_class=clean_label or "Uploaded",
             baseline_result="Upload",
             confidence=1.0 if clean_label else 0.0,
@@ -300,7 +300,7 @@ def api_import_seeds():
                 boot_id=0,
                 device_event_id=0,
                 source="seed",
-                datetime_str=db.utc_now_iso().replace("T", " ")[:19],
+                datetime_str=db.jst_now_iso().replace("T", " ")[:19],
                 predicted_class=inferred_label or "Seed",
                 baseline_result=inferred_label or "Seed",
                 confidence=1.0,
@@ -361,7 +361,7 @@ async def api_train(body: TrainRequest):
         all_classes = [c["name"] for c in db.list_classes(conn)]
         events, _ = db.list_events(conn, label_filter="labeled", limit=2000, offset=0)
         try:
-            model_dict, metrics = trainer.train_model_from_events(events, all_classes)
+            model_dict, metrics = trainer.train_model_from_events(events, all_classes, audio_dir=config.AUDIO_DIR)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 

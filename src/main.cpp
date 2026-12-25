@@ -73,6 +73,7 @@ struct EventSlot {
     float confidence;
     float prototypeSim;
     bool publishedMqtt;
+    uint32_t decisionLatencyMs;
     uint32_t totalDurationMs;
     uint16_t ding1Chunks;
     uint16_t dong1Chunks;
@@ -160,6 +161,7 @@ static float g_publishConfidence = 0.0f;
 static uint32_t g_publishEventId = 0;
 
 static volatile bool g_pendingCandidatePublish = false;
+static char g_candidateEventName[24] = "candidate";
 static char g_candidateType[CLASS_NAME_LEN] = "";
 static float g_candidateConfidence = 0.0f;
 static uint32_t g_candidateEventId = 0;
@@ -584,17 +586,33 @@ static bool copyPcmWindowFromRing(int64_t onsetSample, int16_t *dstPcm) {
     return true;
 }
 
-static uint32_t saveEventSlot(const EventSlot &slot) {
+static uint32_t reserveEventId() {
     uint32_t assignedId = 0;
+    if (g_logMutex && xSemaphoreTake(g_logMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+        assignedId = g_eventNextId++;
+        xSemaphoreGive(g_logMutex);
+    }
+    return assignedId;
+}
+
+static void storeEventSlotWithId(const EventSlot &slot, uint32_t assignedId) {
     if (g_logMutex && xSemaphoreTake(g_logMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
         size_t idx = g_eventCount % MAX_EVENT_SLOTS;
         g_eventSlots[idx] = slot;
-        assignedId = g_eventNextId++;
         g_eventSlots[idx].id = assignedId;
         g_eventCount++;
         xSemaphoreGive(g_logMutex);
     }
-    return assignedId;
+}
+
+static bool modelHasCustomClasses(const MlModel *m) {
+    if (!m || !m->loaded) return false;
+    for (uint8_t c = 1; c < m->numClasses; c++) {
+        if (strcmp(m->classes[c], "Genkan") != 0 && strcmp(m->classes[c], "Entrance") != 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // ============================================================
@@ -699,8 +717,43 @@ void monitorTask(void *pvParameters) {
     unsigned long captureStartMs = 0;
     float captureMaxAmpOverall = 0.0f;
 
+    // 早期確定＆即時通知用ステート（WAV録音はバックグラウンドで32フレームまで継続）
+    bool decisionLocked = false;
+    bool acceptedDetection = false;
+    bool publishedEarlyMqtt = false;
+    uint32_t reservedId = 0;
+    uint32_t decidedLatencyMs = 0;
+    char decidedClass[CLASS_NAME_LEN] = "Noise";
+    char decidedReason[64] = "";
+    float decidedConf = 0.0f;
+    float decidedSim = 0.0f;
+    float earlyFeatures[FEATURE_DIM];
+
     BaselineTracker baseline;
     resetBaselineTracker(baseline);
+
+    auto fireImmediateDetection = [&]() {
+        if (publishedEarlyMqtt) return;
+        publishedEarlyMqtt = true;
+        if (reservedId == 0) {
+            reservedId = reserveEventId();
+        }
+        g_chimeCount++;
+        g_lastChime = String(decidedClass);
+        g_lastDetectTime = millis();
+        g_lastBtnPressTime = millis();
+        g_lastDetectMaxAmp = captureMaxAmpOverall;
+
+        strncpy(g_publishType, decidedClass, sizeof(g_publishType) - 1);
+        g_publishType[sizeof(g_publishType) - 1] = '\0';
+        g_publishConfidence = decidedConf;
+        g_publishEventId = reservedId;
+        g_pendingPublish = true;
+
+        Serial.printf("=== EARLY DETECTED [%s] id=%lu latency=%lums conf=%.2f sim=%.2f (%s) ===\n",
+                      decidedClass, (unsigned long)reservedId, (unsigned long)decidedLatencyMs,
+                      decidedConf, decidedSim, decidedReason);
+    };
 
     while (true) {
         esp_task_wdt_reset();
@@ -778,7 +831,6 @@ void monitorTask(void *pvParameters) {
             if (coolEnough && hasPrevFrame) {
                 bool startByDualFrame = (prevQualified && currQualified);
 
-                // ベースラインチャイム状態機械で 2 チャンク目に入ったかも確認
                 if (startByDualFrame) {
                     captureActive = true;
                     captureCount = 2;
@@ -786,6 +838,16 @@ void monitorTask(void *pvParameters) {
                     captureOnsetSample = prevSampleStart;
                     captureStartMs = (nowMs >= 64) ? (nowMs - 64) : nowMs;
                     captureMaxAmpOverall = (prevSpec.maxAmp > spec.maxAmp) ? prevSpec.maxAmp : spec.maxAmp;
+
+                    decisionLocked = false;
+                    acceptedDetection = false;
+                    publishedEarlyMqtt = false;
+                    reservedId = 0;
+                    decidedLatencyMs = 0;
+                    strcpy(decidedClass, "Noise");
+                    decidedReason[0] = '\0';
+                    decidedConf = 0.0f;
+                    decidedSim = 0.0f;
 
                     captureFrames[0] = prevSpec;
                     captureFrames[1] = spec;
@@ -821,8 +883,10 @@ void monitorTask(void *pvParameters) {
             captureMaxAmpOverall = spec.maxAmp;
         }
 
+        bool prevBtFinished = baseline.finished;
         stepBaselineTracker(baseline, spec, nowMs, cfg);
-        if (!cfg.discoveryMode) {
+
+        if (!cfg.discoveryMode && !publishedEarlyMqtt) {
             switch (baseline.state) {
                 case STATE_DETECTING_DING_1: g_statusText = "Ding 1"; break;
                 case STATE_DETECTING_DONG_1: g_statusText = "Dong 1"; break;
@@ -834,17 +898,94 @@ void monitorTask(void *pvParameters) {
         }
 
         if (captureCount < POST_TRIGGER_FRAMES) {
+            if (!decisionLocked) {
+                // Case 1: ベースライン状態機械が Entrance / Genkan を確定した瞬間に即ML判定＆通知
+                if (!prevBtFinished && baseline.finished &&
+                    (strcmp(baseline.result, "Entrance") == 0 || strcmp(baseline.result, "Genkan") == 0)) {
+                    decidedLatencyMs = (baseline.totalDurationMs > 0) ? baseline.totalDurationMs : (uint32_t)(captureCount * 64);
+
+                    if (cfg.mlEnabled && modelLoaded) {
+                        extractEventFeaturesPartial(captureFrames, captureCount, earlyFeatures);
+                        MlInferenceResult mlRes;
+                        bool hasCustom = false;
+                        if (xSemaphoreTake(g_modelMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+                            mlRes = evaluateMlModel(g_mlModel, earlyFeatures, captureCount, baseline.result);
+                            hasCustom = modelHasCustomClasses(g_mlModel);
+                            xSemaphoreGive(g_modelMutex);
+                        } else {
+                            memset(&mlRes, 0, sizeof(mlRes));
+                        }
+
+                        if (mlRes.accepted) {
+                            decisionLocked = true;
+                            acceptedDetection = true;
+                            strncpy(decidedClass, mlRes.predictedClass, sizeof(decidedClass) - 1);
+                            decidedClass[sizeof(decidedClass) - 1] = '\0';
+                            decidedConf = mlRes.confidence;
+                            decidedSim = mlRes.prototypeSim;
+                            snprintf(decidedReason, sizeof(decidedReason), "Early(%lums) %s",
+                                     (unsigned long)decidedLatencyMs, mlRes.reason);
+                            fireImmediateDetection();
+                        } else if (!hasCustom) {
+                            decisionLocked = true;
+                            acceptedDetection = false;
+                            strcpy(decidedClass, "Noise");
+                            decidedConf = mlRes.confidence;
+                            decidedSim = mlRes.prototypeSim;
+                            snprintf(decidedReason, sizeof(decidedReason), "Early(%lums) %s",
+                                     (unsigned long)decidedLatencyMs, mlRes.reason);
+                        }
+                    } else {
+                        decisionLocked = true;
+                        acceptedDetection = true;
+                        strncpy(decidedClass, baseline.result, sizeof(decidedClass) - 1);
+                        decidedClass[sizeof(decidedClass) - 1] = '\0';
+                        decidedConf = 1.0f;
+                        decidedSim = 0.0f;
+                        snprintf(decidedReason, sizeof(decidedReason), "Early(%lums) %s",
+                                 (unsigned long)decidedLatencyMs, baseline.reason);
+                        fireImmediateDetection();
+                    }
+                }
+                // Case 2: 非チャイム（電話など追加クラス）向けの 1秒 (16フレーム) 早期ML判定
+                else if (captureCount == 16 && baseline.state == STATE_IDLE &&
+                         !cfg.discoveryMode && cfg.mlEnabled && modelLoaded) {
+                    bool hasCustom = false;
+                    MlInferenceResult mlRes;
+                    memset(&mlRes, 0, sizeof(mlRes));
+                    extractEventFeaturesPartial(captureFrames, captureCount, earlyFeatures);
+                    if (xSemaphoreTake(g_modelMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+                        hasCustom = modelHasCustomClasses(g_mlModel);
+                        if (hasCustom) {
+                            mlRes = evaluateMlModel(g_mlModel, earlyFeatures, captureCount, nullptr);
+                        }
+                        xSemaphoreGive(g_modelMutex);
+                    }
+                    if (hasCustom && mlRes.accepted &&
+                        strcmp(mlRes.predictedClass, "Genkan") != 0 &&
+                        strcmp(mlRes.predictedClass, "Entrance") != 0) {
+                        decisionLocked = true;
+                        acceptedDetection = true;
+                        decidedLatencyMs = 16 * 64;
+                        strncpy(decidedClass, mlRes.predictedClass, sizeof(decidedClass) - 1);
+                        decidedClass[sizeof(decidedClass) - 1] = '\0';
+                        decidedConf = mlRes.confidence;
+                        decidedSim = mlRes.prototypeSim;
+                        snprintf(decidedReason, sizeof(decidedReason), "Early(1024ms) %s", mlRes.reason);
+                        fireImmediateDetection();
+                    }
+                }
+            }
             continue;
         }
 
-        // 32フレーム (2.048s) 完了 -> 特徴量抽出・推論・イベント確定
+        // 32フレーム (2.048s) 完了 -> フルWAV保存・未確定イベントの最終判定
         captureActive = false;
         hasPrevFrame = false;
         prevQualified = false;
         g_statusText = "IDLE";
 
         if (!baseline.finished && baseline.state != STATE_IDLE) {
-            // 2.048s 経過時点で未完了なら強制完了扱いにする
             if (baseline.state == STATE_WAIT_ENTRANCE_DING ||
                 baseline.state == STATE_CONFIRMING_DING_2 ||
                 baseline.state == STATE_CONFIRMING_DONG_2) {
@@ -853,7 +994,8 @@ void monitorTask(void *pvParameters) {
             }
         }
 
-        bool meaningful = (captureActiveTonalFrames >= 3) ||
+        bool meaningful = publishedEarlyMqtt ||
+                          (captureActiveTonalFrames >= 3) ||
                           (strcmp(baseline.result, "Abort") != 0) ||
                           (baseline.consecutiveDing >= MIN_ABORT_LOG_DING_CHUNKS);
 
@@ -893,64 +1035,87 @@ void monitorTask(void *pvParameters) {
                      (unsigned)captureActiveTonalFrames, (unsigned)POST_TRIGGER_FRAMES, (int)captureMaxAmpOverall);
         }
 
-        // 推論またはベースライン判定
-        bool acceptedDetection = false;
-        if (cfg.mlEnabled && modelLoaded && xSemaphoreTake(g_modelMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-            MlInferenceResult mlRes = evaluateMlModel(g_mlModel, workSlot->features);
-            xSemaphoreGive(g_modelMutex);
+        if (!decisionLocked) {
+            decidedLatencyMs = (uint32_t)(POST_TRIGGER_FRAMES * 64);
+            if (cfg.mlEnabled && modelLoaded && xSemaphoreTake(g_modelMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+                MlInferenceResult mlRes = evaluateMlModel(g_mlModel, workSlot->features, POST_TRIGGER_FRAMES, nullptr);
+                xSemaphoreGive(g_modelMutex);
 
-            strncpy(workSlot->predictedClass, mlRes.predictedClass, sizeof(workSlot->predictedClass) - 1);
-            workSlot->confidence = mlRes.confidence;
-            workSlot->prototypeSim = mlRes.prototypeSim;
-            strncpy(workSlot->reason, mlRes.reason, sizeof(workSlot->reason) - 1);
-            acceptedDetection = mlRes.accepted;
-        } else {
-            if (strcmp(baseline.result, "Genkan") == 0 || strcmp(baseline.result, "Entrance") == 0) {
-                acceptedDetection = true;
-                strncpy(workSlot->predictedClass, baseline.result, sizeof(workSlot->predictedClass) - 1);
-                workSlot->confidence = 1.0f;
-                workSlot->prototypeSim = 0.0f;
-                strncpy(workSlot->reason, baseline.reason, sizeof(workSlot->reason) - 1);
+                strncpy(decidedClass, mlRes.predictedClass, sizeof(decidedClass) - 1);
+                decidedClass[sizeof(decidedClass) - 1] = '\0';
+                decidedConf = mlRes.confidence;
+                decidedSim = mlRes.prototypeSim;
+                strncpy(decidedReason, mlRes.reason, sizeof(decidedReason) - 1);
+                decidedReason[sizeof(decidedReason) - 1] = '\0';
+                acceptedDetection = mlRes.accepted;
             } else {
-                acceptedDetection = false;
-                strcpy(workSlot->predictedClass, "Noise");
-                workSlot->confidence = 0.0f;
-                workSlot->prototypeSim = 0.0f;
-                strncpy(workSlot->reason,
-                        cfg.discoveryMode ? "Discovery capture" : baseline.reason,
-                        sizeof(workSlot->reason) - 1);
+                if (strcmp(baseline.result, "Genkan") == 0 || strcmp(baseline.result, "Entrance") == 0) {
+                    acceptedDetection = true;
+                    strncpy(decidedClass, baseline.result, sizeof(decidedClass) - 1);
+                    decidedClass[sizeof(decidedClass) - 1] = '\0';
+                    decidedConf = 1.0f;
+                    decidedSim = 0.0f;
+                    strncpy(decidedReason, baseline.reason, sizeof(decidedReason) - 1);
+                    decidedReason[sizeof(decidedReason) - 1] = '\0';
+                } else {
+                    acceptedDetection = false;
+                    strcpy(decidedClass, "Noise");
+                    decidedConf = 0.0f;
+                    decidedSim = 0.0f;
+                    strncpy(decidedReason,
+                            cfg.discoveryMode ? "Discovery capture" : baseline.reason,
+                            sizeof(decidedReason) - 1);
+                    decidedReason[sizeof(decidedReason) - 1] = '\0';
+                }
             }
         }
 
+        strncpy(workSlot->predictedClass, decidedClass, sizeof(workSlot->predictedClass) - 1);
+        workSlot->confidence = decidedConf;
+        workSlot->prototypeSim = decidedSim;
+        strncpy(workSlot->reason, decidedReason, sizeof(workSlot->reason) - 1);
+        workSlot->decisionLatencyMs = decidedLatencyMs;
         workSlot->publishedMqtt = acceptedDetection;
-        uint32_t savedId = saveEventSlot(*workSlot);
+
+        uint32_t finalId = (reservedId > 0) ? reservedId : reserveEventId();
+        storeEventSlotWithId(*workSlot, finalId);
 
         if (acceptedDetection) {
-            g_chimeCount++;
-            g_lastChime = String(workSlot->predictedClass);
-            g_lastDetectTime = millis();
-            g_lastBtnPressTime = millis();
-            g_lastDetectMaxAmp = captureMaxAmpOverall;
+            if (!publishedEarlyMqtt) {
+                g_chimeCount++;
+                g_lastChime = String(workSlot->predictedClass);
+                g_lastDetectTime = millis();
+                g_lastBtnPressTime = millis();
+                g_lastDetectMaxAmp = captureMaxAmpOverall;
 
-            strncpy(g_publishType, workSlot->predictedClass, sizeof(g_publishType) - 1);
-            g_publishType[sizeof(g_publishType) - 1] = '\0';
-            g_publishConfidence = workSlot->confidence;
-            g_publishEventId = savedId;
-            g_pendingPublish = true;
+                strncpy(g_publishType, workSlot->predictedClass, sizeof(g_publishType) - 1);
+                g_publishType[sizeof(g_publishType) - 1] = '\0';
+                g_publishConfidence = workSlot->confidence;
+                g_publishEventId = finalId;
+                g_pendingPublish = true;
 
-            Serial.printf("=== DETECTED [%s] id=%lu conf=%.2f sim=%.2f (%s) ===\n",
-                          workSlot->predictedClass, (unsigned long)savedId,
-                          workSlot->confidence, workSlot->prototypeSim, workSlot->reason);
-        } else {
-            g_lastCandidateTime = millis();
+                Serial.printf("=== DETECTED [%s] id=%lu conf=%.2f sim=%.2f (%s) ===\n",
+                              workSlot->predictedClass, (unsigned long)finalId,
+                              workSlot->confidence, workSlot->prototypeSim, workSlot->reason);
+            }
+            // WAV録音完了をラズパイへ通知して即座にWAV回収させる
+            strcpy(g_candidateEventName, "event_ready");
             strncpy(g_candidateType, workSlot->predictedClass, sizeof(g_candidateType) - 1);
             g_candidateType[sizeof(g_candidateType) - 1] = '\0';
             g_candidateConfidence = workSlot->confidence;
-            g_candidateEventId = savedId;
+            g_candidateEventId = finalId;
+            g_pendingCandidatePublish = true;
+        } else {
+            g_lastCandidateTime = millis();
+            strcpy(g_candidateEventName, "candidate");
+            strncpy(g_candidateType, workSlot->predictedClass, sizeof(g_candidateType) - 1);
+            g_candidateType[sizeof(g_candidateType) - 1] = '\0';
+            g_candidateConfidence = workSlot->confidence;
+            g_candidateEventId = finalId;
             g_pendingCandidatePublish = true;
 
             Serial.printf("--- CANDIDATE/BLOCKED [%s] id=%lu (%s) ---\n",
-                          workSlot->predictedClass, (unsigned long)savedId, workSlot->reason);
+                          workSlot->predictedClass, (unsigned long)finalId, workSlot->reason);
         }
 
         resetBaselineTracker(baseline);
@@ -1049,6 +1214,7 @@ static void appendEventJson(JsonObject &obj, const EventSlot &e, bool includeFea
     obj["confidence"] = roundf(e.confidence * 10000.0f) / 10000.0f;
     obj["prototype_sim"] = roundf(e.prototypeSim * 10000.0f) / 10000.0f;
     obj["published_mqtt"] = e.publishedMqtt;
+    obj["decision_latency_ms"] = e.decisionLatencyMs;
     obj["total_duration_ms"] = e.totalDurationMs;
     obj["ding1_chunks"] = e.ding1Chunks;
     obj["dong1_chunks"] = e.dong1Chunks;
@@ -1595,7 +1761,8 @@ void setupWebServer() {
                 webServer.send(500, "application/json", out);
             } else {
                 webServer.send(200, "application/json", "{\"ok\":true,\"rebooting\":true}");
-                delay(400);
+                webServer.client().flush();
+                delay(600);
                 ESP.restart();
             }
         },
@@ -1840,7 +2007,7 @@ void loop() {
             if (g_pendingCandidatePublish) {
                 g_pendingCandidatePublish = false;
                 JsonDocument doc;
-                doc["event"] = "candidate";
+                doc["event"] = g_candidateEventName;
                 doc["type"] = g_candidateType;
                 doc["device_id"] = DEVICE_ID;
                 doc["value"] = 0;
@@ -1901,5 +2068,5 @@ void loop() {
     }
 
     esp_task_wdt_reset();
-    delay(10);
+    delay(2);
 }
