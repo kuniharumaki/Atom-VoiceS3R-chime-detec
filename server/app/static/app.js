@@ -3,6 +3,8 @@ let state = {
   events: [],
   filter: "all",
   activeTab: "events",
+  prevClassesSig: "",
+  prevTotalCount: null,
 };
 
 function showToast(msg, isError = false) {
@@ -126,6 +128,15 @@ function renderDashboard() {
   renderClasses();
   renderUploadSelect();
   renderSummaryBars();
+
+  const classesSig = JSON.stringify((d.classes || []).map((c) => [c.name, c.display_name, c.color]));
+  if (classesSig !== state.prevClassesSig) {
+    state.prevClassesSig = classesSig;
+    const isPlayingAudio = [...document.querySelectorAll("audio")].some((a) => !a.paused);
+    if (state.events.length > 0 && !isPlayingAudio) {
+      renderEvents();
+    }
+  }
 }
 
 function renderFilters() {
@@ -523,10 +534,26 @@ async function uploadOtaFirmware(ev) {
 }
 
 async function init() {
-  await Promise.all([loadDashboard(), loadEvents()]);
+  const [dashData, eventsData] = await Promise.all([
+    api("/api/dashboard"),
+    api(`/api/events?label_filter=${encodeURIComponent(state.filter)}&limit=60`),
+  ]);
+  state.dashboard = dashData;
+  state.prevTotalCount = dashData?.counts?.total ?? null;
+  state.events = eventsData.items || [];
+  renderDashboard();
+  renderEvents();
+
   setInterval(async () => {
     try {
+      const prevTotal = state.prevTotalCount;
       await loadDashboard();
+      const newTotal = state.dashboard?.counts?.total ?? null;
+      state.prevTotalCount = newTotal;
+      const isPlayingAudio = [...document.querySelectorAll("audio")].some((a) => !a.paused);
+      if (newTotal !== null && prevTotal !== null && newTotal !== prevTotal && !isPlayingAudio) {
+        await loadEvents();
+      }
     } catch {
       // silent background refresh
     }

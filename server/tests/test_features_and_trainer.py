@@ -135,6 +135,14 @@ def test_fastapi_endpoints_flow(tmp_path):
         assert r_health.status_code == 200
         assert r_health.json()["status"] == "ok"
 
+        r_index = client.get("/")
+        assert r_index.status_code == 200
+        assert "/app.js?v=2" in r_index.text
+
+        r_js = client.get("/app.js")
+        assert r_js.status_code == 200
+        assert "prevClassesSig" in r_js.text
+
         r_seed = client.post("/api/events/import-seeds")
         assert r_seed.status_code == 200
         assert r_seed.json()["imported"] == 4
