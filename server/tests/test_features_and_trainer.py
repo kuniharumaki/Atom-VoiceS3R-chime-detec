@@ -137,7 +137,7 @@ def test_fastapi_endpoints_flow(tmp_path):
 
         r_index = client.get("/")
         assert r_index.status_code == 200
-        assert "/app.js?v=2" in r_index.text
+        assert "/app.js?v=3" in r_index.text
 
         r_js = client.get("/app.js")
         assert r_js.status_code == 200
@@ -290,3 +290,91 @@ def test_jst_timestamps_and_migration(tmp_path):
         assert m_row["model"]["trained_at"] == "2026-12-25T14:08:54+09:00"
     finally:
         conn.close()
+
+
+def test_bulk_operations_and_cutoff_cleanup(tmp_path):
+    config.DATA_DIR = tmp_path
+    config.AUDIO_DIR = tmp_path / "audio"
+    config.MODELS_DIR = tmp_path / "models"
+    config.DB_PATH = tmp_path / "bulk_test.db"
+
+    with TestClient(app) as client:
+        conn = db.get_connection()
+        try:
+            config.AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+            dummy_wav = _synth_impulse_noise()
+            specs = [
+                # (datetime_str, published_mqtt, label, wav_name)
+                ("2026-12-20 10:00:00", False, None, "old_unlabeled_1.wav"),
+                ("2026-12-21 10:00:00", False, None, "old_unlabeled_2.wav"),
+                ("2026-12-21 12:00:00", False, "Noise", "old_labeled_noise.wav"),
+                ("2026-12-21 14:00:00", True, None, "old_published.wav"),
+                ("2026-12-24 10:00:00", False, None, "new_unlabeled_1.wav"),
+                ("2026-12-24 12:00:00", False, None, "new_unlabeled_2.wav"),
+            ]
+            ids = []
+            for idx, (dt_s, pub, lbl, wname) in enumerate(specs, start=1):
+                (config.AUDIO_DIR / wname).write_bytes(dummy_wav)
+                ev_id = db.insert_event(
+                    conn,
+                    boot_id=999,
+                    device_event_id=idx,
+                    source="device",
+                    datetime_str=dt_s,
+                    predicted_class="Noise",
+                    baseline_result="Abort",
+                    confidence=0.5,
+                    prototype_sim=0.3,
+                    published_mqtt=pub,
+                    reason="test",
+                    timeline="test",
+                    max_amp=16000.0,
+                    features=[0.0] * features.FEATURE_DIM,
+                    audio_filename=wname,
+                    label=lbl,
+                )
+                ids.append(ev_id)
+        finally:
+            conn.close()
+
+        # 1. Dry-run cutoff cleanup <= 2026-12-22T00:00 (must match only old_unlabeled_1 & old_unlabeled_2)
+        r_dry = client.post(
+            "/api/events/cleanup-unlabeled",
+            json={"before": "2026-12-22T00:00", "dry_run": True},
+        )
+        assert r_dry.status_code == 200
+        assert r_dry.json()["matched"] == 2
+        assert r_dry.json()["estimated_bytes"] > 0
+
+        # 2. Execute cutoff cleanup
+        r_exec = client.post(
+            "/api/events/cleanup-unlabeled",
+            json={"before": "2026-12-22T00:00", "dry_run": False},
+        )
+        assert r_exec.status_code == 200
+        assert r_exec.json()["deleted"] == 2
+        assert not (config.AUDIO_DIR / "old_unlabeled_1.wav").exists()
+        assert not (config.AUDIO_DIR / "old_unlabeled_2.wav").exists()
+        # Labeled & published events must remain untouched
+        assert (config.AUDIO_DIR / "old_labeled_noise.wav").exists()
+        assert (config.AUDIO_DIR / "old_published.wav").exists()
+        assert (config.AUDIO_DIR / "new_unlabeled_1.wav").exists()
+
+        # 3. Bulk label the two new unlabeled events
+        r_bl = client.post(
+            "/api/events/bulk-label",
+            json={"event_ids": [ids[4], ids[5]], "label": "Noise"},
+        )
+        assert r_bl.status_code == 200
+        assert r_bl.json()["updated"] == 2
+
+        # 4. Bulk delete one of them + old_labeled_noise
+        r_bd = client.post(
+            "/api/events/bulk-delete",
+            json={"event_ids": [ids[2], ids[4]]},
+        )
+        assert r_bd.status_code == 200
+        assert r_bd.json()["deleted"] == 2
+        assert not (config.AUDIO_DIR / "old_labeled_noise.wav").exists()
+        assert not (config.AUDIO_DIR / "new_unlabeled_1.wav").exists()
+        assert (config.AUDIO_DIR / "new_unlabeled_2.wav").exists()

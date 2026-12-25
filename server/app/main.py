@@ -42,6 +42,21 @@ class EventLabelPatch(BaseModel):
     notes: str | None = None
 
 
+class BulkLabelRequest(BaseModel):
+    event_ids: list[int]
+    label: str | None = None
+
+
+class BulkDeleteRequest(BaseModel):
+    event_ids: list[int]
+
+
+class CleanupUnlabeledRequest(BaseModel):
+    before: str
+    include_published: bool = False
+    dry_run: bool = False
+
+
 class SoundClassCreate(BaseModel):
     name: str
     display_name: str
@@ -208,6 +223,45 @@ def api_delete_event(event_id: int):
     finally:
         conn.close()
     return {"ok": True}
+
+
+@app.post("/api/events/bulk-label")
+def api_bulk_label_events(body: BulkLabelRequest):
+    conn = db.get_connection()
+    try:
+        updated = db.bulk_update_labels(conn, body.event_ids, body.label)
+        return {"ok": True, "updated": updated}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        conn.close()
+
+
+@app.post("/api/events/bulk-delete")
+def api_bulk_delete_events(body: BulkDeleteRequest):
+    conn = db.get_connection()
+    try:
+        res = db.bulk_delete_events(conn, body.event_ids)
+        return {"ok": True, **res}
+    finally:
+        conn.close()
+
+
+@app.post("/api/events/cleanup-unlabeled")
+def api_cleanup_unlabeled_events(body: CleanupUnlabeledRequest):
+    conn = db.get_connection()
+    try:
+        res = db.cleanup_unlabeled_events_before(
+            conn,
+            body.before,
+            include_published=body.include_published,
+            dry_run=body.dry_run,
+        )
+        return {"ok": True, **res}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        conn.close()
 
 
 @app.post("/api/events/upload")

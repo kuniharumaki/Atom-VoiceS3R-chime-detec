@@ -263,3 +263,56 @@ audio { width: 100%; height: 34px; margin: 6px 0 10px; }
   font-size: 0.85rem;
 }
 .btn-row { display: flex; gap: 10px; flex-wrap: wrap; }
+
+.bulk-panel {
+  margin-bottom: 14px;
+  background: var(--surface-2);
+  border-color: #3b4f6e;
+}
+.bulk-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 18px;
+}
+.bulk-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.preset-pills {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.bulk-action-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.bulk-select, .bulk-input {
+  background: #0b1120;
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 7px 10px;
+  border-radius: 6px;
+  font-size: 0.85rem;
+}
+.cleanup-preview {
+  font-size: 0.8rem;
+  color: #cbd5e1;
+  background: #0b1120;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 10px;
+}
+.ev-check {
+  width: 17px;
+  height: 17px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.event-card.selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35);
+}

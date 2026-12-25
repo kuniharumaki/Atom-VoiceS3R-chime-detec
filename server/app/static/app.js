@@ -5,6 +5,8 @@ let state = {
   activeTab: "events",
   prevClassesSig: "",
   prevTotalCount: null,
+  selectedIds: new Set(),
+  bulkPanelOpen: false,
 };
 
 function showToast(msg, isError = false) {
@@ -219,10 +221,12 @@ function renderEvents() {
         ? `<audio controls preload="none" src="/api/events/${ev.id}/audio"></audio>`
         : `<div class="muted" style="margin:6px 0;">音声ファイルなし</div>`;
 
+      const isChecked = state.selectedIds.has(ev.id);
       return `
-        <div class="event-card">
+        <div class="event-card ${isChecked ? "selected" : ""}">
           <div>
             <div class="event-header">
+              <input type="checkbox" class="ev-check" ${isChecked ? "checked" : ""} onchange="toggleSelectEvent(${ev.id}, this.checked)">
               <strong>#${ev.id}</strong>
               <span style="color:var(--muted);font-size:0.85rem;">${formatJstDateTime(ev.datetime_str)}</span>
               <span class="badge" style="background:${pred.color}22;color:${pred.color};border-color:${pred.color}66;">推論: ${pred.display_name}</span>
@@ -251,6 +255,7 @@ function renderEvents() {
   state.events.forEach((ev) => {
     drawSpectrogram(document.getElementById(`spec-${ev.id}`), ev.spectrogram);
   });
+  updateSelectedCounter();
 }
 
 function renderSummaryBars() {
@@ -294,6 +299,175 @@ function renderUploadSelect() {
   const prev = sel.value;
   sel.innerHTML = `<option value="">(未設定)</option>` + classes.map((c) => `<option value="${c.name}">${c.display_name} (${c.name})</option>`).join("");
   if (prev) sel.value = prev;
+
+  const bulkSel = document.getElementById("bulk-label-select");
+  if (bulkSel) {
+    const prevBulk = bulkSel.value;
+    bulkSel.innerHTML = classes.map((c) => `<option value="${c.name}">${c.display_name} (${c.name})</option>`).join("");
+    if (prevBulk) bulkSel.value = prevBulk;
+  }
+}
+
+function updateSelectedCounter() {
+  const el = document.getElementById("bulk-selected-count");
+  if (el) el.textContent = `選択中: ${state.selectedIds.size} 件`;
+}
+
+function toggleBulkPanel() {
+  state.bulkPanelOpen = !state.bulkPanelOpen;
+  const panel = document.getElementById("bulk-panel");
+  const btn = document.getElementById("btn-toggle-bulk");
+  panel.classList.toggle("hidden", !state.bulkPanelOpen);
+  btn.classList.toggle("btn-pri", state.bulkPanelOpen);
+  btn.classList.toggle("btn-sec", !state.bulkPanelOpen);
+  if (state.bulkPanelOpen) {
+    const dtInput = document.getElementById("cleanup-before-dt");
+    if (!dtInput.value) {
+      setCleanupPresetHours(24);
+    } else {
+      previewCutoffCleanup();
+    }
+  }
+}
+
+function toggleSelectEvent(eventId, checked) {
+  if (checked) {
+    state.selectedIds.add(eventId);
+  } else {
+    state.selectedIds.delete(eventId);
+  }
+  updateSelectedCounter();
+  renderEvents();
+}
+
+function selectEventsByMode(mode) {
+  if (mode === "clear") {
+    state.selectedIds.clear();
+  } else if (mode === "all") {
+    state.events.forEach((ev) => state.selectedIds.add(ev.id));
+  } else if (mode === "unlabeled_blocked") {
+    state.selectedIds.clear();
+    state.events.forEach((ev) => {
+      if (!ev.label && !ev.published_mqtt) {
+        state.selectedIds.add(ev.id);
+      }
+    });
+  }
+  updateSelectedCounter();
+  renderEvents();
+}
+
+async function bulkAssignSelected() {
+  const ids = [...state.selectedIds];
+  if (!ids.length) {
+    showToast("対象イベントを選択してください", true);
+    return;
+  }
+  const label = document.getElementById("bulk-label-select").value;
+  if (!label) return;
+  try {
+    const res = await api("/api/events/bulk-label", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ event_ids: ids, label }),
+    });
+    state.selectedIds.clear();
+    showToast(`${res.updated} 件を「${classMeta(label).display_name}」に一括振り分けしました`);
+    await Promise.all([loadDashboard(), loadEvents()]);
+  } catch (e) {
+    showToast(e.message, true);
+  }
+}
+
+async function bulkDeleteSelected() {
+  const ids = [...state.selectedIds];
+  if (!ids.length) {
+    showToast("削除するイベントを選択してください", true);
+    return;
+  }
+  if (!confirm(`選択中の ${ids.length} 件のイベントと録音WAVを削除しますか？`)) return;
+  try {
+    const res = await api("/api/events/bulk-delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ event_ids: ids }),
+    });
+    state.selectedIds.clear();
+    showToast(`${res.deleted} 件を削除しました (${(res.freed_bytes / 1024).toFixed(1)} KB 解放)`);
+    await Promise.all([loadDashboard(), loadEvents()]);
+  } catch (e) {
+    showToast(e.message, true);
+  }
+}
+
+function setCleanupPresetHours(hoursAgo) {
+  const target = new Date(Date.now() - hoursAgo * 3600 * 1000);
+  const parts = new Intl.DateTimeFormat("ja-JP", {
+    timeZone: "Asia/Tokyo",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).formatToParts(target);
+  const get = (t) => parts.find((p) => p.type === t)?.value || "00";
+  const localIso = `${get("year")}-${get("month")}-${get("day")}T${get("hour")}:${get("minute")}:${get("second")}`;
+  document.getElementById("cleanup-before-dt").value = localIso;
+  previewCutoffCleanup();
+}
+
+async function previewCutoffCleanup() {
+  const before = document.getElementById("cleanup-before-dt").value;
+  const box = document.getElementById("cleanup-preview");
+  if (!before) {
+    box.textContent = "基準日時を選択すると削除対象件数をプレビューします（ラベル済み・通知済みは保護されます）";
+    return;
+  }
+  try {
+    const res = await api("/api/events/cleanup-unlabeled", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ before, dry_run: true }),
+    });
+    box.textContent = `対象 (${res.cutoff_jst} JST 以前・未振り分けブロック): ${res.matched} 件 / 約 ${(res.estimated_bytes / 1024).toFixed(1)} KB（ラベル済み・通知済みは保護）`;
+  } catch (e) {
+    box.textContent = `プレビューエラー: ${e.message}`;
+  }
+}
+
+async function executeCutoffCleanup() {
+  const before = document.getElementById("cleanup-before-dt").value;
+  if (!before) {
+    showToast("削除基準日時を選択してください", true);
+    return;
+  }
+  try {
+    const prev = await api("/api/events/cleanup-unlabeled", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ before, dry_run: true }),
+    });
+    if (prev.matched === 0) {
+      showToast(`${prev.cutoff_jst} 以前の削除対象はありません`);
+      return;
+    }
+    if (!confirm(`${prev.cutoff_jst} (JST) 以前の未振り分けブロック候補 ${prev.matched} 件 (約 ${(prev.estimated_bytes / 1024).toFixed(1)} KB) を削除しますか？\n※ラベル済みデータとMQTT通知済み履歴は削除されません。`)) {
+      return;
+    }
+    const res = await api("/api/events/cleanup-unlabeled", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ before, dry_run: false }),
+    });
+    state.selectedIds.clear();
+    showToast(`${res.deleted} 件を削除しました (${(res.freed_bytes / 1024).toFixed(1)} KB 解放)`);
+    await Promise.all([loadDashboard(), loadEvents()]);
+    await previewCutoffCleanup();
+  } catch (e) {
+    showToast(e.message, true);
+  }
 }
 
 async function loadDashboard() {
@@ -551,7 +725,7 @@ async function init() {
       const newTotal = state.dashboard?.counts?.total ?? null;
       state.prevTotalCount = newTotal;
       const isPlayingAudio = [...document.querySelectorAll("audio")].some((a) => !a.paused);
-      if (newTotal !== null && prevTotal !== null && newTotal !== prevTotal && !isPlayingAudio) {
+      if (newTotal !== null && prevTotal !== null && newTotal !== prevTotal && !isPlayingAudio && state.selectedIds.size === 0) {
         await loadEvents();
       }
     } catch {
