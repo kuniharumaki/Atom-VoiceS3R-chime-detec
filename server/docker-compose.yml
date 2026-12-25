@@ -3,6 +3,8 @@ services:
     build: .
     container_name: chime-ml-studio
     restart: unless-stopped
+    environment:
+      - TZ=${TZ:-Asia/Tokyo}
     ports:
       - "${PORT:-8085}:8085"
     env_file:

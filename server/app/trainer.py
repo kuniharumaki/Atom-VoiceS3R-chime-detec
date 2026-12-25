@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +16,7 @@ from .features import (
     extract_post_frames_from_wav_bytes,
 )
 
+JST = timezone(timedelta(hours=9))
 MAX_TREES = 30
 MAX_DEPTH = 5
 MAX_NODES_PER_TREE = 64
@@ -261,7 +262,7 @@ def _fit_bundle(
 
     model_dict: dict[str, Any] = {
         "version": version,
-        "trained_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+        "trained_at": datetime.now(JST).isoformat(timespec="seconds"),
         "classes": classes,
         "class_thresholds": [0.0] + [0.45] * (num_classes - 1),
         "class_min_sim": [0.0] + [0.55] * (num_classes - 1),

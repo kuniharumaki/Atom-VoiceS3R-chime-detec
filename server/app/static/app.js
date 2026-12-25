@@ -36,6 +36,33 @@ function switchTab(tabName) {
   if (tabName === "train") loadModels();
 }
 
+function formatJstDateTime(val) {
+  if (!val) return "-";
+  if (typeof val === "string" && val.includes("T") && (val.endsWith("Z") || /[+-]\d{2}:\d{2}$/.test(val))) {
+    const dt = new Date(val);
+    if (!Number.isNaN(dt.getTime())) {
+      const parts = new Intl.DateTimeFormat("ja-JP", {
+        timeZone: "Asia/Tokyo",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hour12: false,
+      }).formatToParts(dt);
+      const get = (t) => parts.find((p) => p.type === t)?.value || "00";
+      return `${get("year")}-${get("month")}-${get("day")} ${get("hour")}:${get("minute")}:${get("second")}`;
+    }
+  }
+  return String(val);
+}
+
+function formatJstTime(val) {
+  const full = formatJstDateTime(val);
+  return full.length >= 19 ? full.slice(11, 19) : full;
+}
+
 function classMeta(name) {
   const classes = state.dashboard?.classes || [];
   return classes.find((c) => c.name === name) || { name, display_name: name, color: "#38bdf8" };
@@ -82,7 +109,7 @@ function renderDashboard() {
 
   document.getElementById("stat-mqtt").textContent = d.mqtt_connected ? "MQTT 接続済み" : "MQTT 未接続";
   document.getElementById("stat-mqtt-sub").textContent = d.last_sync_ok_at
-    ? `最終同期: ${d.last_sync_ok_at.slice(11, 19)}`
+    ? `最終同期: ${formatJstTime(d.last_sync_ok_at)} (JST)`
     : (d.last_sync_error || "同期待機中");
 
   document.getElementById("btn-import-seeds").classList.toggle("hidden", !d.seed_available);
@@ -186,7 +213,7 @@ function renderEvents() {
           <div>
             <div class="event-header">
               <strong>#${ev.id}</strong>
-              <span style="color:var(--muted);font-size:0.85rem;">${ev.datetime_str}</span>
+              <span style="color:var(--muted);font-size:0.85rem;">${formatJstDateTime(ev.datetime_str)}</span>
               <span class="badge" style="background:${pred.color}22;color:${pred.color};border-color:${pred.color}66;">推論: ${pred.display_name}</span>
               ${mqttBadge}
               ${lblBadge}
@@ -367,7 +394,7 @@ async function loadModels() {
         <div class="model-item">
           <div>
             <strong>v${m.version}</strong> (${m.classes.join(", ")})<br>
-            <span class="muted">${m.created_at.slice(0, 19).replace("T", " ")} ${m.deployed_at ? "✅反映済" : ""}</span>
+            <span class="muted">${formatJstDateTime(m.created_at)} ${m.deployed_at ? "✅反映済" : ""}</span>
           </div>
           <button class="btn btn-sec" onclick="deployModelVersion(${m.version})">この版を反映</button>
         </div>

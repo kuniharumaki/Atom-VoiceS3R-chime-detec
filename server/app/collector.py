@@ -243,7 +243,7 @@ class DeviceCollector:
                         conn.close()
 
                     self._last_sync_error = None
-                    self._last_sync_ok_at = db.utc_now_iso()
+                    self._last_sync_ok_at = db.jst_now_iso()
                     return {"synced": synced_count, "boot_id": boot_id, "latest_id": max_seen_id}
 
             except Exception as exc:

@@ -230,3 +230,55 @@ def test_early_horizon_detection_and_tight_mask(tmp_path):
     res_phone_early = trainer.evaluate_model_json(multi_model, phone_f16, num_frames=16)
     assert res_phone_early["accepted"] is True
     assert res_phone_early["predicted_class"] == "Phone"
+
+
+def test_jst_timestamps_and_migration(tmp_path):
+    assert db.jst_now_iso().endswith("+09:00")
+
+    test_db = tmp_path / "jst_test.db"
+    db.init_db(test_db)
+    conn = db.get_connection(test_db)
+    try:
+        # Insert legacy +00:00 rows for seed, device, class, and model
+        conn.execute(
+            "UPDATE sound_classes SET created_at = '2026-12-25T04:46:44+00:00' WHERE name = 'Genkan'"
+        )
+        conn.execute(
+            """
+            INSERT INTO events (boot_id, device_event_id, source, datetime_str, features_json, created_at)
+            VALUES
+              (0, 0, 'seed', '2026-12-25 04:50:00', '[]', '2026-12-25T04:50:00+00:00'),
+              (123, 1, 'device', '2026-12-25 13:55:00', '[]', '2026-12-25T04:55:00+00:00')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO models (created_at, classes_json, metrics_json, model_json, deployed_at)
+            VALUES ('2026-12-25T05:08:54+00:00', '["Noise","Genkan"]', '{}', '{"trained_at":"2026-12-25T05:08:54+00:00"}', '2026-12-25T05:08:54+00:00')
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Re-run init_db to trigger idempotent JST migration
+    db.init_db(test_db)
+    conn = db.get_connection(test_db)
+    try:
+        cls_row = conn.execute("SELECT created_at FROM sound_classes WHERE name = 'Genkan'").fetchone()
+        assert cls_row["created_at"] == "2026-12-25T13:46:44+09:00"
+
+        seed_row = conn.execute("SELECT datetime_str, created_at FROM events WHERE source = 'seed'").fetchone()
+        assert seed_row["datetime_str"] == "2026-12-25 13:50:00"
+        assert seed_row["created_at"] == "2026-12-25T13:50:00+09:00"
+
+        dev_row = conn.execute("SELECT datetime_str, created_at FROM events WHERE source = 'device'").fetchone()
+        assert dev_row["datetime_str"] == "2026-12-25 13:55:00"  # ESP32 JST preserved
+        assert dev_row["created_at"] == "2026-12-25T13:55:00+09:00"
+
+        m_row = db.get_latest_model(conn)
+        assert m_row["created_at"] == "2026-12-25T14:08:54+09:00"
+        assert m_row["deployed_at"] == "2026-12-25T14:08:54+09:00"
+        assert m_row["model"]["trained_at"] == "2026-12-25T14:08:54+09:00"
+    finally:
+        conn.close()

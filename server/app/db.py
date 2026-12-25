@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -15,8 +15,26 @@ BUILTIN_CLASSES = [
 ]
 
 
-def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+JST = timezone(timedelta(hours=9))
+
+
+def jst_now_iso() -> str:
+    return datetime.now(JST).isoformat(timespec="seconds")
+
+
+utc_now_iso = jst_now_iso
+
+
+def to_jst_iso(value: str | None) -> str | None:
+    if not value:
+        return value
+    try:
+        dt = datetime.fromisoformat(value)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(JST).isoformat(timespec="seconds")
+    except ValueError:
+        return value
 
 
 def get_connection(db_path: Path | None = None) -> sqlite3.Connection:
@@ -85,7 +103,7 @@ def init_db(db_path: Path | None = None) -> None:
             """
         )
 
-        now = utc_now_iso()
+        now = jst_now_iso()
         for name, display_name, color, is_builtin in BUILTIN_CLASSES:
             conn.execute(
                 """
@@ -106,9 +124,51 @@ def init_db(db_path: Path | None = None) -> None:
         for k, v in defaults.items():
             conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v))
 
+        _migrate_timestamps_to_jst(conn)
         conn.commit()
     finally:
         conn.close()
+
+
+def _migrate_timestamps_to_jst(conn: sqlite3.Connection) -> None:
+    """Idempotently convert legacy +00:00 UTC timestamps in SQLite rows to +09:00 JST."""
+    for row in conn.execute("SELECT name, created_at FROM sound_classes WHERE created_at LIKE '%+00:00'").fetchall():
+        conn.execute("UPDATE sound_classes SET created_at = ? WHERE name = ?", (to_jst_iso(row["created_at"]), row["name"]))
+
+    for row in conn.execute(
+        "SELECT version, created_at, deployed_at, model_json FROM models "
+        "WHERE created_at LIKE '%+00:00' OR deployed_at LIKE '%+00:00'"
+    ).fetchall():
+        new_created = to_jst_iso(row["created_at"])
+        new_deployed = to_jst_iso(row["deployed_at"])
+        try:
+            m_dict = json.loads(row["model_json"])
+            if m_dict.get("trained_at"):
+                m_dict["trained_at"] = to_jst_iso(m_dict["trained_at"])
+            new_model_json = json.dumps(m_dict)
+        except Exception:
+            new_model_json = row["model_json"]
+        conn.execute(
+            "UPDATE models SET created_at = ?, deployed_at = ?, model_json = ? WHERE version = ?",
+            (new_created, new_deployed, new_model_json, row["version"]),
+        )
+
+    for row in conn.execute(
+        "SELECT id, source, datetime_str, created_at FROM events WHERE created_at LIKE '%+00:00'"
+    ).fetchall():
+        old_created = row["created_at"]
+        new_created = to_jst_iso(old_created)
+        new_dt_str = row["datetime_str"]
+        if (
+            row["source"] in ("seed", "upload")
+            and new_created
+            and row["datetime_str"] == old_created[:19].replace("T", " ")
+        ):
+            new_dt_str = new_created[:19].replace("T", " ")
+        conn.execute(
+            "UPDATE events SET datetime_str = ?, created_at = ? WHERE id = ?",
+            (new_dt_str, new_created, row["id"]),
+        )
 
 
 def get_settings(conn: sqlite3.Connection) -> dict[str, str]:
@@ -146,7 +206,7 @@ def add_class(conn: sqlite3.Connection, name: str, display_name: str, color: str
     clean_name = name.strip()
     if not clean_name or len(clean_name) > 23 or not all(c.isalnum() or c in ("_", "-") for c in clean_name):
         raise ValueError("クラス名は英数字・ハイフン・アンダースコア（23文字以内）で指定してください")
-    now = utc_now_iso()
+    now = jst_now_iso()
     conn.execute(
         "INSERT INTO sound_classes (name, display_name, color, is_builtin, created_at) VALUES (?, ?, ?, 0, ?)",
         (clean_name, display_name.strip() or clean_name, color, now),
@@ -189,7 +249,7 @@ def insert_event(
     label: str | None = None,
     notes: str = "",
 ) -> int:
-    now = utc_now_iso()
+    now = jst_now_iso()
     if boot_id > 0 and device_event_id > 0:
         existing = conn.execute(
             "SELECT id FROM events WHERE boot_id = ? AND device_event_id = ?",
@@ -356,7 +416,7 @@ def save_model(
     metrics: dict[str, Any],
     model_dict: dict[str, Any],
 ) -> int:
-    now = utc_now_iso()
+    now = jst_now_iso()
     cur = conn.execute(
         "INSERT INTO models (created_at, classes_json, metrics_json, model_json) VALUES (?, ?, ?, ?)",
         (now, json.dumps(classes), json.dumps(metrics), json.dumps(model_dict)),
@@ -370,5 +430,5 @@ def save_model(
 
 
 def mark_model_deployed(conn: sqlite3.Connection, version: int) -> None:
-    conn.execute("UPDATE models SET deployed_at = ? WHERE version = ?", (utc_now_iso(), version))
+    conn.execute("UPDATE models SET deployed_at = ? WHERE version = ?", (jst_now_iso(), version))
     conn.commit()
