@@ -20,8 +20,8 @@ class DeviceCollector:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._mqtt_client: mqtt.Client | None = None
         self._poll_task: asyncio.Task | None = None
-        self._sync_lock = asyncio.Lock()
-        self._stop_event = asyncio.Event()
+        self._sync_lock: asyncio.Lock | None = None
+        self._stop_event: asyncio.Event | None = None
         self._mqtt_connected = False
         self._last_sync_error: str | None = None
         self._last_sync_ok_at: str | None = None
@@ -40,12 +40,14 @@ class DeviceCollector:
 
     def start(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
-        self._stop_event.clear()
+        self._sync_lock = asyncio.Lock()
+        self._stop_event = asyncio.Event()
         self._start_mqtt()
         self._poll_task = loop.create_task(self._poll_loop())
 
     async def stop(self) -> None:
-        self._stop_event.set()
+        if self._stop_event:
+            self._stop_event.set()
         if self._poll_task:
             self._poll_task.cancel()
             try:

@@ -369,6 +369,135 @@ def delete_event(conn: sqlite3.Connection, event_id: int, audio_dir: Path | None
     conn.commit()
 
 
+def _parse_event_jst_datetime(datetime_str: str, created_at: str) -> datetime:
+    ds = (datetime_str or "").strip()
+    if len(ds) >= 19 and ds.startswith("20"):
+        try:
+            return datetime.strptime(ds[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=JST)
+        except ValueError:
+            pass
+    dt = datetime.fromisoformat(created_at)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=JST)
+    return dt.astimezone(JST)
+
+
+def parse_cutoff_jst(before_str: str) -> datetime:
+    raw = (before_str or "").strip()
+    if not raw:
+        raise ValueError("基準日時を指定してください")
+    try:
+        dt = datetime.fromisoformat(raw.replace(" ", "T"))
+    except ValueError as exc:
+        raise ValueError(f"日時の形式が不正です: {before_str}") from exc
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=JST)
+    return dt.astimezone(JST)
+
+
+def bulk_update_labels(conn: sqlite3.Connection, event_ids: list[int], label: str | None) -> int:
+    clean_ids = sorted({int(i) for i in event_ids if int(i) > 0})
+    if not clean_ids:
+        return 0
+    if label is not None and label != "":
+        exists = conn.execute("SELECT 1 FROM sound_classes WHERE name = ?", (label,)).fetchone()
+        if not exists:
+            raise ValueError(f"Unknown sound class: {label}")
+        target_label: str | None = label
+    else:
+        target_label = None
+
+    placeholders = ",".join("?" for _ in clean_ids)
+    cur = conn.execute(
+        f"UPDATE events SET label = ? WHERE id IN ({placeholders})",
+        [target_label, *clean_ids],
+    )
+    conn.commit()
+    return int(cur.rowcount)
+
+
+def bulk_delete_events(
+    conn: sqlite3.Connection,
+    event_ids: list[int],
+    audio_dir: Path | None = None,
+) -> dict[str, int]:
+    clean_ids = sorted({int(i) for i in event_ids if int(i) > 0})
+    if not clean_ids:
+        return {"deleted": 0, "freed_bytes": 0}
+
+    base_dir = audio_dir or config.AUDIO_DIR
+    placeholders = ",".join("?" for _ in clean_ids)
+    rows = conn.execute(
+        f"SELECT id, audio_filename FROM events WHERE id IN ({placeholders})",
+        clean_ids,
+    ).fetchall()
+
+    freed_bytes = 0
+    for row in rows:
+        fname = row["audio_filename"]
+        if fname:
+            target = base_dir / fname
+            if target.exists():
+                try:
+                    freed_bytes += target.stat().st_size
+                except OSError:
+                    pass
+                target.unlink()
+
+    cur = conn.execute(f"DELETE FROM events WHERE id IN ({placeholders})", clean_ids)
+    conn.commit()
+    return {"deleted": int(cur.rowcount), "freed_bytes": int(freed_bytes)}
+
+
+def cleanup_unlabeled_events_before(
+    conn: sqlite3.Connection,
+    before_str: str,
+    *,
+    include_published: bool = False,
+    dry_run: bool = False,
+    audio_dir: Path | None = None,
+) -> dict[str, Any]:
+    cutoff_dt = parse_cutoff_jst(before_str)
+    base_dir = audio_dir or config.AUDIO_DIR
+
+    sql = "SELECT id, datetime_str, created_at, audio_filename FROM events WHERE label IS NULL"
+    if not include_published:
+        sql += " AND published_mqtt = 0"
+    rows = conn.execute(sql).fetchall()
+
+    matched_ids: list[int] = []
+    estimated_bytes = 0
+    for row in rows:
+        ev_dt = _parse_event_jst_datetime(row["datetime_str"], row["created_at"])
+        if ev_dt <= cutoff_dt:
+            matched_ids.append(int(row["id"]))
+            fname = row["audio_filename"]
+            if fname:
+                target = base_dir / fname
+                if target.exists():
+                    try:
+                        estimated_bytes += target.stat().st_size
+                    except OSError:
+                        pass
+
+    cutoff_fmt = cutoff_dt.strftime("%Y-%m-%d %H:%M:%S")
+    if dry_run:
+        return {
+            "dry_run": True,
+            "matched": len(matched_ids),
+            "estimated_bytes": int(estimated_bytes),
+            "cutoff_jst": cutoff_fmt,
+        }
+
+    res = bulk_delete_events(conn, matched_ids, audio_dir=base_dir)
+    return {
+        "dry_run": False,
+        "deleted": res["deleted"],
+        "freed_bytes": res["freed_bytes"],
+        "cutoff_jst": cutoff_fmt,
+    }
+
+
 def get_latest_model(conn: sqlite3.Connection) -> dict[str, Any] | None:
     row = conn.execute("SELECT * FROM models ORDER BY version DESC LIMIT 1").fetchone()
     if not row:

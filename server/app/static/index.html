@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Chime ML Studio — Atom VoiceS3R</title>
-  <link rel="stylesheet" href="/style.css?v=2">
+  <link rel="stylesheet" href="/style.css?v=3">
 </head>
 <body>
   <div class="container">
@@ -60,10 +60,46 @@
       <div class="toolbar">
         <div id="filter-pills" class="filter-pills"></div>
         <div class="toolbar-right">
+          <button id="btn-toggle-bulk" class="btn btn-sec" onclick="toggleBulkPanel()">🧹 一括整理</button>
           <button id="btn-import-seeds" class="btn btn-sec hidden" onclick="importSeeds()">
             📥 初期サンプルWAV取り込み
           </button>
           <button class="btn btn-pri" onclick="switchTab('classes')">＋ WAV手動アップロード</button>
+        </div>
+      </div>
+      <div id="bulk-panel" class="card bulk-panel hidden">
+        <div class="bulk-grid">
+          <div class="bulk-section">
+            <h3>☑️ 選択して一括操作</h3>
+            <div class="preset-pills">
+              <button type="button" class="pill" onclick="selectEventsByMode('all')">表示中を全選択</button>
+              <button type="button" class="pill" onclick="selectEventsByMode('unlabeled_blocked')">未振り分けブロックのみ選択</button>
+              <button type="button" class="pill" onclick="selectEventsByMode('clear')">選択解除</button>
+              <span id="bulk-selected-count" class="muted" style="margin:0;align-self:center;">選択中: 0 件</span>
+            </div>
+            <div class="bulk-action-row">
+              <select id="bulk-label-select" class="bulk-select"></select>
+              <button type="button" class="btn btn-pri" onclick="bulkAssignSelected()">一括振り分け</button>
+              <button type="button" class="btn btn-dan" onclick="bulkDeleteSelected()">🗑 選択分を削除</button>
+            </div>
+          </div>
+
+          <div class="bulk-section">
+            <h3>🧹 指定日時以前の未振り分けノイズデータ削除</h3>
+            <div class="preset-pills">
+              <button type="button" class="pill" onclick="setCleanupPresetHours(0)">現在時刻</button>
+              <button type="button" class="pill" onclick="setCleanupPresetHours(24)">1日前</button>
+              <button type="button" class="pill" onclick="setCleanupPresetHours(72)">3日前</button>
+              <button type="button" class="pill" onclick="setCleanupPresetHours(168)">7日前</button>
+              <button type="button" class="pill" onclick="setCleanupPresetHours(336)">14日前</button>
+              <button type="button" class="pill" onclick="setCleanupPresetHours(720)">30日前</button>
+            </div>
+            <div class="bulk-action-row">
+              <input id="cleanup-before-dt" type="datetime-local" step="1" class="bulk-input" onchange="previewCutoffCleanup()">
+              <button type="button" class="btn btn-dan" onclick="executeCutoffCleanup()">🧹 指定日時以前を削除</button>
+            </div>
+            <div id="cleanup-preview" class="cleanup-preview">基準日時を選択すると削除対象件数をプレビューします（ラベル済み・通知済みは保護されます）</div>
+          </div>
         </div>
       </div>
       <div id="events-list" class="events-list"></div>
@@ -186,6 +222,6 @@
     </section>
   </div>
 
-  <script src="/app.js?v=2"></script>
+  <script src="/app.js?v=3"></script>
 </body>
 </html>
