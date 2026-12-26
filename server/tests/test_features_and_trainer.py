@@ -138,6 +138,10 @@ def test_fastapi_endpoints_flow(tmp_path):
         r_index = client.get("/")
         assert r_index.status_code == 200
         assert "/app.js?v=3" in r_index.text
+        assert "/favicon.svg" in r_index.text
+
+        assert client.get("/favicon.svg").status_code == 200
+        assert client.get("/favicon.ico").status_code == 200
 
         r_js = client.get("/app.js")
         assert r_js.status_code == 200

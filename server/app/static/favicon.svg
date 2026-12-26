@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#0f172a" stroke="#38bdf8" stroke-width="2.5"/>
+  <!-- Sound wave arcs -->
+  <path d="M47 22 A14 14 0 0 1 47 40" fill="none" stroke="#38bdf8" stroke-width="3" stroke-linecap="round"/>
+  <path d="M52 17 A21 21 0 0 1 52 45" fill="none" stroke="#38bdf8" stroke-opacity="0.65" stroke-width="2.8" stroke-linecap="round"/>
+  <!-- Bell body -->
+  <path d="M29 14 C21.5 14 17 19.5 17 27 L17 36 L13 41 C12.2 42 12.9 43.5 14.2 43.5 L43.8 43.5 C45.1 43.5 45.8 42 45 41 L41 36 L41 27 C41 19.5 36.5 14 29 14 Z" fill="#fbbf24"/>
+  <!-- Bell top knob -->
+  <circle cx="29" cy="12" r="2.6" fill="#fbbf24"/>
+  <!-- Bell clapper -->
+  <path d="M24.5 45.5 A4.5 4.5 0 0 0 33.5 45.5 Z" fill="#f59e0b"/>
+</svg>
