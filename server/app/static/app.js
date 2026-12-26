@@ -1,12 +1,24 @@
+const SMART_THRESHOLDS_STORAGE_KEY = "chime_smart_thresholds_v1";
+const DEFAULT_SMART_THRESHOLDS = {
+  effConf: 60,
+  effOp: "or",
+  effSim: 45,
+  skipConf: 70,
+  skipOp: "and",
+  skipSim: 35,
+};
+
 let state = {
   dashboard: null,
   events: [],
   filter: "all",
+  limit: 150,
   activeTab: "events",
   prevClassesSig: "",
   prevTotalCount: null,
   selectedIds: new Set(),
   bulkPanelOpen: false,
+  smartThresholds: { ...DEFAULT_SMART_THRESHOLDS },
 };
 
 function showToast(msg, isError = false) {
@@ -256,6 +268,7 @@ function renderEvents() {
     drawSpectrogram(document.getElementById(`spec-${ev.id}`), ev.spectrogram);
   });
   updateSelectedCounter();
+  updateSmartMatchCounts();
 }
 
 function renderSummaryBars() {
@@ -340,6 +353,101 @@ function toggleSelectEvent(eventId, checked) {
   renderEvents();
 }
 
+function loadSmartThresholds() {
+  try {
+    const raw = localStorage.getItem(SMART_THRESHOLDS_STORAGE_KEY);
+    if (raw) {
+      state.smartThresholds = { ...DEFAULT_SMART_THRESHOLDS, ...JSON.parse(raw) };
+    }
+  } catch {
+    state.smartThresholds = { ...DEFAULT_SMART_THRESHOLDS };
+  }
+  syncSmartThresholdInputs();
+}
+
+function syncSmartThresholdInputs() {
+  const th = state.smartThresholds;
+  const setVal = (id, val) => {
+    const el = document.getElementById(id);
+    if (el) el.value = String(val);
+  };
+  setVal("th-eff-conf", th.effConf);
+  setVal("th-eff-op", th.effOp);
+  setVal("th-eff-sim", th.effSim);
+  setVal("th-skip-conf", th.skipConf);
+  setVal("th-skip-op", th.skipOp);
+  setVal("th-skip-sim", th.skipSim);
+  updateSmartMatchCounts();
+}
+
+function onSmartThresholdChange() {
+  state.smartThresholds = {
+    effConf: Number(document.getElementById("th-eff-conf")?.value ?? DEFAULT_SMART_THRESHOLDS.effConf),
+    effOp: document.getElementById("th-eff-op")?.value || DEFAULT_SMART_THRESHOLDS.effOp,
+    effSim: Number(document.getElementById("th-eff-sim")?.value ?? DEFAULT_SMART_THRESHOLDS.effSim),
+    skipConf: Number(document.getElementById("th-skip-conf")?.value ?? DEFAULT_SMART_THRESHOLDS.skipConf),
+    skipOp: document.getElementById("th-skip-op")?.value || DEFAULT_SMART_THRESHOLDS.skipOp,
+    skipSim: Number(document.getElementById("th-skip-sim")?.value ?? DEFAULT_SMART_THRESHOLDS.skipSim),
+  };
+  try {
+    localStorage.setItem(SMART_THRESHOLDS_STORAGE_KEY, JSON.stringify(state.smartThresholds));
+  } catch {
+    // ignore storage errors
+  }
+  updateSmartMatchCounts();
+}
+
+function resetSmartThresholds() {
+  state.smartThresholds = { ...DEFAULT_SMART_THRESHOLDS };
+  try {
+    localStorage.removeItem(SMART_THRESHOLDS_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+  syncSmartThresholdInputs();
+  showToast("選択しきい値を初期値に戻しました");
+}
+
+function matchesHighEffect(ev, th = state.smartThresholds) {
+  if (ev.label || ev.published_mqtt) return false;
+  const confPct = Math.round((ev.confidence || 0) * 100);
+  const simPct = Math.round((ev.prototype_sim || 0) * 100);
+  const c1 = confPct <= th.effConf;
+  const c2 = simPct >= th.effSim;
+  return th.effOp === "and" ? (c1 && c2) : (c1 || c2);
+}
+
+function matchesLowValue(ev, th = state.smartThresholds) {
+  if (ev.label || ev.published_mqtt) return false;
+  const confPct = Math.round((ev.confidence || 0) * 100);
+  const simPct = Math.round((ev.prototype_sim || 0) * 100);
+  const c1 = confPct >= th.skipConf;
+  const c2 = simPct <= th.skipSim;
+  return th.skipOp === "or" ? (c1 || c2) : (c1 && c2);
+}
+
+function updateSmartMatchCounts() {
+  const th = state.smartThresholds;
+  const setText = (id, text) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = text;
+  };
+  setText("lbl-eff-conf", String(th.effConf));
+  setText("lbl-eff-sim", String(th.effSim));
+  setText("lbl-skip-conf", String(th.skipConf));
+  setText("lbl-skip-sim", String(th.skipSim));
+
+  const effCount = state.events.filter((ev) => matchesHighEffect(ev, th)).length;
+  const skipCount = state.events.filter((ev) => matchesLowValue(ev, th)).length;
+  setText("btn-sel-high-effect", `🎯 効果大を選択 (${effCount}件)`);
+  setText("btn-sel-low-value", `🍃 登録不要を選択 (${skipCount}件)`);
+}
+
+function changeEventsLimit(val) {
+  state.limit = Number(val) || 150;
+  loadEvents();
+}
+
 function selectEventsByMode(mode) {
   if (mode === "clear") {
     state.selectedIds.clear();
@@ -352,6 +460,22 @@ function selectEventsByMode(mode) {
         state.selectedIds.add(ev.id);
       }
     });
+  } else if (mode === "high_effect") {
+    state.selectedIds.clear();
+    state.events.forEach((ev) => {
+      if (matchesHighEffect(ev)) state.selectedIds.add(ev.id);
+    });
+    const bulkSel = document.getElementById("bulk-label-select");
+    if (bulkSel && [...bulkSel.options].some((o) => o.value === "Noise")) {
+      bulkSel.value = "Noise";
+    }
+    showToast(`効果大（境界付近の候補）を ${state.selectedIds.size} 件選択しました`);
+  } else if (mode === "low_value") {
+    state.selectedIds.clear();
+    state.events.forEach((ev) => {
+      if (matchesLowValue(ev)) state.selectedIds.add(ev.id);
+    });
+    showToast(`登録不要（余裕で弾けた候補）を ${state.selectedIds.size} 件選択しました`);
   }
   updateSelectedCounter();
   renderEvents();
@@ -476,7 +600,7 @@ async function loadDashboard() {
 }
 
 async function loadEvents() {
-  const data = await api(`/api/events?label_filter=${encodeURIComponent(state.filter)}&limit=60`);
+  const data = await api(`/api/events?label_filter=${encodeURIComponent(state.filter)}&limit=${state.limit}`);
   state.events = data.items || [];
   renderEvents();
 }
@@ -708,9 +832,10 @@ async function uploadOtaFirmware(ev) {
 }
 
 async function init() {
+  loadSmartThresholds();
   const [dashData, eventsData] = await Promise.all([
     api("/api/dashboard"),
-    api(`/api/events?label_filter=${encodeURIComponent(state.filter)}&limit=60`),
+    api(`/api/events?label_filter=${encodeURIComponent(state.filter)}&limit=${state.limit}`),
   ]);
   state.dashboard = dashData;
   state.prevTotalCount = dashData?.counts?.total ?? null;
