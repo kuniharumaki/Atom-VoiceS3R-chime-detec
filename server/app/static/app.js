@@ -50,6 +50,7 @@ function switchTab(tabName) {
   document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabName}`));
   if (tabName === "train") loadModels();
+  if (tabName === "settings") loadDeviceRuntimeConfig();
 }
 
 function formatJstDateTime(val) {
@@ -797,6 +798,32 @@ async function saveSettings(ev) {
   }
 }
 
+async function loadDeviceRuntimeConfig() {
+  try {
+    const cfg = await api("/api/device/config");
+    if (typeof cfg.ml_enabled === "boolean") {
+      document.getElementById("cfg-ml-enabled").checked = cfg.ml_enabled;
+    }
+    if (cfg.amp_threshold_start != null) {
+      document.getElementById("cfg-amp-start").value = cfg.amp_threshold_start;
+    }
+    if (cfg.onset_purity_min != null) {
+      document.getElementById("cfg-onset-purity").value = cfg.onset_purity_min;
+    }
+    if (cfg.onset_low_ratio_max != null) {
+      document.getElementById("cfg-onset-low-ratio").value = cfg.onset_low_ratio_max;
+    }
+    if (cfg.min_tonal_frames != null) {
+      document.getElementById("cfg-min-tonal-frames").value = cfg.min_tonal_frames;
+    }
+    if (cfg.discovery_amp_threshold != null) {
+      document.getElementById("cfg-amp-disc").value = cfg.discovery_amp_threshold;
+    }
+  } catch {
+    // Device may be offline; keep form defaults
+  }
+}
+
 async function saveDeviceRuntimeConfig() {
   try {
     await api("/api/device/config", {
@@ -805,11 +832,14 @@ async function saveDeviceRuntimeConfig() {
       body: JSON.stringify({
         ml_enabled: document.getElementById("cfg-ml-enabled").checked,
         amp_threshold_start: Number(document.getElementById("cfg-amp-start").value),
+        onset_purity_min: Number(document.getElementById("cfg-onset-purity").value),
+        onset_low_ratio_max: Number(document.getElementById("cfg-onset-low-ratio").value),
+        min_tonal_frames: Number(document.getElementById("cfg-min-tonal-frames").value),
         discovery_amp_threshold: Number(document.getElementById("cfg-amp-disc").value),
       }),
     });
     showToast("マイコン動作設定を保存しました");
-    await loadDashboard();
+    await Promise.all([loadDashboard(), loadDeviceRuntimeConfig()]);
   } catch (e) {
     showToast(e.message, true);
   }
@@ -842,6 +872,7 @@ async function init() {
   state.events = eventsData.items || [];
   renderDashboard();
   renderEvents();
+  loadDeviceRuntimeConfig();
 
   setInterval(async () => {
     try {

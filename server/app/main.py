@@ -80,6 +80,9 @@ class DeviceConfigProxy(BaseModel):
     amp_threshold_continue: float | None = None
     amp_threshold_ding2: float | None = None
     discovery_amp_threshold: float | None = None
+    onset_purity_min: float | None = None
+    onset_low_ratio_max: float | None = None
+    min_tonal_frames: int | None = None
     cooldown_ms: int | None = None
     discovery_mode: bool | None = None
     discovery_timeout_sec: int | None = None
@@ -510,6 +513,28 @@ async def api_update_settings(body: SettingsUpdate):
     collector.reload_settings()
     sync_res = await collector.sync_from_device()
     return {"settings": s, "sync": sync_res}
+
+
+@app.get("/api/device/config")
+async def api_get_device_config():
+    conn = db.get_connection()
+    try:
+        device_ip = _get_device_ip(conn)
+    finally:
+        conn.close()
+    if not device_ip:
+        raise HTTPException(status_code=400, detail="マイコンのIPアドレスが未設定です")
+
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            r = await client.get(f"http://{device_ip}/api/config")
+            if r.status_code != 200:
+                raise HTTPException(status_code=502, detail=f"設定取得失敗: {r.text}")
+            return r.json()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"マイコン ({device_ip}) に接続できません: {exc}")
 
 
 @app.post("/api/device/config")
