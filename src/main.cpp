@@ -112,6 +112,9 @@ struct RuntimeConfig {
     float ampThresholdContinue;
     float ampThresholdDing2;
     float discoveryAmpThreshold;
+    float onsetPurityMin;
+    float onsetLowRatioMax;
+    uint16_t minTonalFrames;
     uint32_t cooldownMs;
     bool discoveryMode;
     unsigned long discoveryStartedMs;
@@ -124,6 +127,9 @@ static RuntimeConfig g_runtimeConfig = {
     8000.0f,  // ampThresholdContinue
     12000.0f, // ampThresholdDing2
     8000.0f,  // discoveryAmpThreshold
+    0.18f,    // onsetPurityMin (bandPeak / (allBands + low + high))
+    0.65f,    // onsetLowRatioMax (lowMag / bandPeak)
+    3,        // minTonalFrames (minimum qualified tonal frames in 2.05s window)
     3000,     // cooldownMs
     false,    // discoveryMode (RAM only)
     0,        // discoveryStartedMs
@@ -480,6 +486,9 @@ static void saveRuntimeConfigToFs() {
     doc["amp_threshold_continue"] = cfg.ampThresholdContinue;
     doc["amp_threshold_ding2"] = cfg.ampThresholdDing2;
     doc["discovery_amp_threshold"] = cfg.discoveryAmpThreshold;
+    doc["onset_purity_min"] = cfg.onsetPurityMin;
+    doc["onset_low_ratio_max"] = cfg.onsetLowRatioMax;
+    doc["min_tonal_frames"] = cfg.minTonalFrames;
     doc["cooldown_ms"] = cfg.cooldownMs;
 
     File f = LittleFS.open("/config.json", FILE_WRITE);
@@ -505,6 +514,18 @@ static void loadRuntimeConfigFromFs() {
         if (doc["amp_threshold_continue"].is<float>()) g_runtimeConfig.ampThresholdContinue = doc["amp_threshold_continue"].as<float>();
         if (doc["amp_threshold_ding2"].is<float>()) g_runtimeConfig.ampThresholdDing2 = doc["amp_threshold_ding2"].as<float>();
         if (doc["discovery_amp_threshold"].is<float>()) g_runtimeConfig.discoveryAmpThreshold = doc["discovery_amp_threshold"].as<float>();
+        if (doc["onset_purity_min"].is<float>()) {
+            float v = doc["onset_purity_min"].as<float>();
+            if (v >= 0.05f && v <= 0.80f) g_runtimeConfig.onsetPurityMin = v;
+        }
+        if (doc["onset_low_ratio_max"].is<float>()) {
+            float v = doc["onset_low_ratio_max"].as<float>();
+            if (v >= 0.05f && v <= 5.0f) g_runtimeConfig.onsetLowRatioMax = v;
+        }
+        if (doc["min_tonal_frames"].is<uint16_t>()) {
+            uint16_t v = doc["min_tonal_frames"].as<uint16_t>();
+            if (v >= 2 && v <= 16) g_runtimeConfig.minTonalFrames = v;
+        }
         if (doc["cooldown_ms"].is<uint32_t>()) g_runtimeConfig.cooldownMs = doc["cooldown_ms"].as<uint32_t>();
         xSemaphoreGive(g_configMutex);
     }
@@ -659,15 +680,7 @@ static bool isFrameTonalQualified(
 ) {
     if (spec.maxAmp < ampGate) return false;
 
-    // 従来互換の Ding (652Hz) 判定
-    if (spec.maxAmp >= cfg.ampThresholdStart &&
-        spec.bandMag[5] > 15000.0f &&
-        spec.bandMag[5] > spec.dingNoiseAvg * 2.0f &&
-        spec.bandMag[5] > spec.bandMag[3] * 1.5f) {
-        return true;
-    }
-
-    float totalSpec = 0.0f;
+    float totalSpec = spec.lowMag + spec.highMag;
     float bestMasked = 0.0f;
     for (size_t b = 0; b < NUM_SPEC_BANDS; b++) {
         totalSpec += spec.bandMag[b];
@@ -676,13 +689,17 @@ static bool isFrameTonalQualified(
         }
     }
 
-    if (bestMasked > 15000.0f &&
-        (bestMasked / (totalSpec + 1.0f)) >= 0.16f &&
-        bestMasked > 1.35f * spec.lowMag) {
-        return true;
+    if (bestMasked <= 15000.0f) return false;
+
+    const float purity = bestMasked / (totalSpec + 1.0f);
+    const float lowRatio = spec.lowMag / (bestMasked + 1.0f);
+
+    if (cfg.discoveryMode) {
+        // 新種音キャプチャモード時は未知の電子音も取りこぼさないよう緩やかに判定
+        return (purity >= 0.12f) && (lowRatio <= 1.0f);
     }
 
-    return false;
+    return (purity >= cfg.onsetPurityMin) && (lowRatio <= cfg.onsetLowRatioMax);
 }
 
 void monitorTask(void *pvParameters) {
@@ -995,9 +1012,9 @@ void monitorTask(void *pvParameters) {
         }
 
         bool meaningful = publishedEarlyMqtt ||
-                          (captureActiveTonalFrames >= 3) ||
+                          cfg.discoveryMode ||
                           (strcmp(baseline.result, "Abort") != 0) ||
-                          (baseline.consecutiveDing >= MIN_ABORT_LOG_DING_CHUNKS);
+                          (captureActiveTonalFrames >= cfg.minTonalFrames);
 
         if (!meaningful) {
             resetBaselineTracker(baseline);
@@ -1584,6 +1601,9 @@ void setupWebServer() {
         doc["amp_threshold_continue"] = cfg.ampThresholdContinue;
         doc["amp_threshold_ding2"] = cfg.ampThresholdDing2;
         doc["discovery_amp_threshold"] = cfg.discoveryAmpThreshold;
+        doc["onset_purity_min"] = roundf(cfg.onsetPurityMin * 1000.0f) / 1000.0f;
+        doc["onset_low_ratio_max"] = roundf(cfg.onsetLowRatioMax * 1000.0f) / 1000.0f;
+        doc["min_tonal_frames"] = cfg.minTonalFrames;
         doc["cooldown_ms"] = cfg.cooldownMs;
         doc["discovery_mode"] = cfg.discoveryMode;
         doc["discovery_timeout_sec"] = cfg.discoveryTimeoutSec;
@@ -1622,6 +1642,27 @@ void setupWebServer() {
                 g_runtimeConfig.discoveryAmpThreshold = doc["discovery_amp_threshold"].as<float>();
                 persistNeeded = true;
             }
+            if (doc["onset_purity_min"].is<float>()) {
+                float v = doc["onset_purity_min"].as<float>();
+                if (v >= 0.05f && v <= 0.80f) {
+                    g_runtimeConfig.onsetPurityMin = v;
+                    persistNeeded = true;
+                }
+            }
+            if (doc["onset_low_ratio_max"].is<float>()) {
+                float v = doc["onset_low_ratio_max"].as<float>();
+                if (v >= 0.05f && v <= 5.0f) {
+                    g_runtimeConfig.onsetLowRatioMax = v;
+                    persistNeeded = true;
+                }
+            }
+            if (doc["min_tonal_frames"].is<uint16_t>()) {
+                uint16_t v = doc["min_tonal_frames"].as<uint16_t>();
+                if (v >= 2 && v <= 16) {
+                    g_runtimeConfig.minTonalFrames = v;
+                    persistNeeded = true;
+                }
+            }
             if (doc["cooldown_ms"].is<uint32_t>()) {
                 g_runtimeConfig.cooldownMs = doc["cooldown_ms"].as<uint32_t>();
                 persistNeeded = true;
@@ -1646,6 +1687,11 @@ void setupWebServer() {
         JsonDocument resp;
         resp["ok"] = true;
         resp["ml_enabled"] = g_runtimeConfig.mlEnabled;
+        resp["amp_threshold_start"] = g_runtimeConfig.ampThresholdStart;
+        resp["discovery_amp_threshold"] = g_runtimeConfig.discoveryAmpThreshold;
+        resp["onset_purity_min"] = roundf(g_runtimeConfig.onsetPurityMin * 1000.0f) / 1000.0f;
+        resp["onset_low_ratio_max"] = roundf(g_runtimeConfig.onsetLowRatioMax * 1000.0f) / 1000.0f;
+        resp["min_tonal_frames"] = g_runtimeConfig.minTonalFrames;
         resp["discovery_mode"] = g_runtimeConfig.discoveryMode;
         resp["discovery_timeout_sec"] = g_runtimeConfig.discoveryTimeoutSec;
         String out;

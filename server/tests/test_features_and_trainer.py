@@ -137,7 +137,7 @@ def test_fastapi_endpoints_flow(tmp_path):
 
         r_index = client.get("/")
         assert r_index.status_code == 200
-        assert "/app.js?v=4" in r_index.text
+        assert "/app.js?v=5" in r_index.text
         assert "/favicon.svg" in r_index.text
         assert "th-eff-conf" in r_index.text
         assert "th-skip-conf" in r_index.text
@@ -386,3 +386,86 @@ def test_bulk_operations_and_cutoff_cleanup(tmp_path):
         assert not (config.AUDIO_DIR / "old_labeled_noise.wav").exists()
         assert not (config.AUDIO_DIR / "new_unlabeled_1.wav").exists()
         assert (config.AUDIO_DIR / "new_unlabeled_2.wav").exists()
+
+
+def test_device_config_proxy_onset_tuning(tmp_path, monkeypatch):
+    import app.main as main_mod
+
+    config.DATA_DIR = tmp_path
+    config.AUDIO_DIR = tmp_path / "audio"
+    config.MODELS_DIR = tmp_path / "models"
+    config.DB_PATH = tmp_path / "cfg_test.db"
+
+    captured: dict = {}
+
+    class _FakeResponse:
+        status_code = 200
+        text = "ok"
+
+        def __init__(self, payload: dict):
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url: str):
+            captured["get_url"] = url
+            return _FakeResponse(
+                {
+                    "ml_enabled": True,
+                    "amp_threshold_start": 15000.0,
+                    "onset_purity_min": 0.18,
+                    "onset_low_ratio_max": 0.65,
+                    "min_tonal_frames": 3,
+                    "discovery_amp_threshold": 8000.0,
+                }
+            )
+
+        async def post(self, url: str, json: dict):
+            captured["post_url"] = url
+            captured["post_json"] = json
+            return _FakeResponse({"ok": True, **json})
+
+    monkeypatch.setattr(main_mod.httpx, "AsyncClient", _FakeAsyncClient)
+
+    with TestClient(app) as client:
+        conn = db.get_connection()
+        try:
+            db.update_settings(conn, {"device_ip": "192.168.50.102"})
+        finally:
+            conn.close()
+
+        r_get = client.get("/api/device/config")
+        assert r_get.status_code == 200
+        assert captured["get_url"] == "http://192.168.50.102/api/config"
+        assert r_get.json()["onset_purity_min"] == 0.18
+        assert r_get.json()["onset_low_ratio_max"] == 0.65
+        assert r_get.json()["min_tonal_frames"] == 3
+
+        r_post = client.post(
+            "/api/device/config",
+            json={
+                "amp_threshold_start": 16000.0,
+                "onset_purity_min": 0.2,
+                "onset_low_ratio_max": 0.6,
+                "min_tonal_frames": 3,
+            },
+        )
+        assert r_post.status_code == 200
+        assert captured["post_url"] == "http://192.168.50.102/api/config"
+        assert captured["post_json"] == {
+            "amp_threshold_start": 16000.0,
+            "onset_purity_min": 0.2,
+            "onset_low_ratio_max": 0.6,
+            "min_tonal_frames": 3,
+        }

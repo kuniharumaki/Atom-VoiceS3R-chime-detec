@@ -262,6 +262,15 @@
             <label>開始音量閾値 (amp_threshold_start)
               <input id="cfg-amp-start" type="number" value="15000" step="500">
             </label>
+            <label>オンセット純度 下限 (onset_purity_min — 高いほどノイズ除去強 / 推奨 0.18)
+              <input id="cfg-onset-purity" type="number" value="0.18" min="0.05" max="0.80" step="0.01">
+            </label>
+            <label>低周波ノイズ比 上限 (onset_low_ratio_max — 低いほど低音ノイズ除去強 / 推奨 0.65)
+              <input id="cfg-onset-low-ratio" type="number" value="0.65" min="0.05" max="5.00" step="0.05">
+            </label>
+            <label>最小トーン継続フレーム数 (min_tonal_frames — 1フレーム=64ms / 推奨 3)
+              <input id="cfg-min-tonal-frames" type="number" value="3" min="2" max="16" step="1">
+            </label>
             <label>新種音キャプチャ閾値 (discovery_amp_threshold)
               <input id="cfg-amp-disc" type="number" value="8000" step="500">
             </label>
@@ -280,6 +289,6 @@
     </section>
   </div>
 
-  <script src="/app.js?v=4"></script>
+  <script src="/app.js?v=5"></script>
 </body>
 </html>
